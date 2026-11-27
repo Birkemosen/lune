@@ -1446,6 +1446,9 @@ void Lv6ZoneController::run_cycle_() {
     // Heat source not running (Touch's phase): static balance; running, prestart or
     // no word from Touch: the load law.
     dbp.idle = get_hp_phase() == HpPhase::IDLE;
+    // Touch's tightened margin means a room on another manifold is cold: rooms here
+    // at their target turn down to the minimum load (dynamic_balance::load_factor).
+    dbp.yield_at_target = std::isfinite(get_touch_close_margin());
     bool closed[NUM_ZONES];
     bool moving[NUM_ZONES];
     float openings[NUM_ZONES];
