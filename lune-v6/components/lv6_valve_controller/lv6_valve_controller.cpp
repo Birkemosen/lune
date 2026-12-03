@@ -2370,9 +2370,13 @@ void Lv6ValveController::process_tick_() {
       bits |= 0x08;
     // Past pin contact and before the bump has passed (or the seat rise armed
     // by distance), a set pin breaking loose is not a jam: popoff steps up to
-    // the breakaway rung.
+    // the breakaway rung. Only a pin the plunger had let go of can have set, so
+    // a close that meets the pin without free travel first (a re-home from a
+    // partly open valve, the seat within reach) keeps the ordinary popoff -
+    // stueetage z6 pressed its seat to 41.8 mA under the breakaway rung.
     if (rev33_backend_ != nullptr && current_dir_ == MotorDirection::CLOSE &&
-        stroke_.contact_seen() && !seat_rise_.armed())
+        stroke_.contact_seen() && !seat_rise_.armed() &&
+        stroke_.contact_count() >= StrokeLearningConfig{}.min_free_ripples)
       bits |= 0x10;
     cap_ctx_.store(bits, std::memory_order_release);
   }
