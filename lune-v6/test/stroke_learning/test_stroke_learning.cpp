@@ -195,7 +195,39 @@ void test_seat_rise_arms_by_distance_without_a_bump() {
       break;
   }
   assert(!armed_early);
+  assert(!det.broke_over() && "armed by distance, no breakaway");
   assert(det.tripped() && count >= 2500 && count < 2700);
+}
+
+void test_seat_rise_passes_a_set_pin_breakaway() {
+  // 1. sal z5 2026-12-03, closing from open: contact at 1025 (22 mA), the set
+  // pin ramps to a 37 mA breakaway at ~1640, falls to a flat 30 mA plateau,
+  // and the seat lies well past it. The bump is not the seat; the fall arms
+  // the plateau reference and marks the breakaway.
+  SeatRiseDetector det{};
+  det.reset();
+  uint32_t count = 1025;
+  uint32_t armed_at = 0;
+  for (uint32_t t = 10; t <= 40000; t += 10) {
+    count = 1025 + t * 85 / 1000;
+    float c;
+    if (count < 1640)
+      c = 22.0f + static_cast<float>(count - 1025) * (15.0f / 615.0f);
+    else if (count < 1700)
+      c = 37.0f - static_cast<float>(count - 1640) * (7.0f / 60.0f);
+    else
+      c = 30.0f;
+    if (count >= 2600)
+      c += std::min(2.5f, static_cast<float>(count - 2600) * 0.02f);
+    det.observe(t, count, c, 1025, 22.0f);
+    if (det.armed() && armed_at == 0)
+      armed_at = count;
+    if (det.tripped())
+      break;
+  }
+  assert(det.broke_over() && "the fall after the bump is a breakaway");
+  assert(armed_at > 1640 && armed_at < 1800);
+  assert(det.tripped() && count >= 2600 && count < 2800 && "the seat, not the bump");
 }
 
 /// Flat pin load at `plateau`, then a seat of `seat_step` mA from count 2500.
@@ -398,6 +430,7 @@ int main(int argc, char **argv) {
   test_pin_ramp_is_not_a_seat();
   test_seat_rise_ignores_a_dip_in_the_pin_ramp();
   test_seat_rise_arms_by_distance_without_a_bump();
+  test_seat_rise_passes_a_set_pin_breakaway();
   test_seat_rise_scales_with_the_pin_load();
   test_happy_path_learns_the_median_range();
   test_starting_on_the_pin_grows_the_open_leg();

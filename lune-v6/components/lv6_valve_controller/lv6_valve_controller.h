@@ -843,6 +843,9 @@ class Lv6ValveController : public esphome::Component {
   float pin_anchor_ma_{0.0f};
   /// Close moves past the pin: soft seat as a rise over the pressing plateau.
   SeatRiseDetector seat_rise_{};
+  /// This close passed a breakaway bump; the move ceiling no longer trusts the
+  /// learned stroke (build_ceiling_inputs_).
+  bool breakover_lift_{false};
   /// Zone has a learned pin-to-seat depth, so the endpoint window can place
   /// the seat and the rate-based close trip may be trusted past the pin.
   bool close_seating_learned_{false};

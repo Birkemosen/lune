@@ -128,6 +128,7 @@ class SeatRiseDetector {
 
   void reset() {
     armed_ = false;
+    broke_over_ = false;
     tripped_ = false;
     peak_ma_ = 0.0f;
     plateau_ma_ = 0.0f;
@@ -158,6 +159,7 @@ class SeatRiseDetector {
       if (!broke_over && !far_enough)
         return;
       armed_ = true;
+      broke_over_ = broke_over;
       plateau_ma_ = current_ma;
     }
     plateau_ma_ = std::min(plateau_ma_, current_ma);
@@ -175,6 +177,8 @@ class SeatRiseDetector {
   }
 
   bool armed() const { return armed_; }
+  /// Armed by a fall from the peak (a breakaway bump passed), not by distance.
+  bool broke_over() const { return broke_over_; }
   bool tripped() const { return tripped_; }
   float plateau_ma() const { return plateau_ma_; }
   /// Rise currently required above the plateau.
@@ -183,6 +187,7 @@ class SeatRiseDetector {
  private:
   SeatRiseConfig cfg_;
   bool armed_{false};
+  bool broke_over_{false};
   bool tripped_{false};
   float peak_ma_{0.0f};
   float plateau_ma_{0.0f};

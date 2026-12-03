@@ -189,6 +189,12 @@ enum class FastTrip : uint8_t {
 struct CapLadder {
   float seat_ma{34.0f};     ///< endpoint, gated to a seated stroke phase
   float popoff_ma{36.0f};   ///< ungated close backstop
+  /// Close backstop while a pin that has set breaks loose. A valve that stood
+  /// fully open for a long time needs more force to start the pin than to
+  /// press it (1. sal z5 2026-12-03: 35-37 mA, blocked at up to 43 mA, then a
+  /// flat 30 mA plateau on to the seat), so the popoff rung read the breakaway
+  /// as a jam. Only before the bump has passed; the seat itself keeps popoff.
+  float breakaway_ma{46.0f};
   float stall_ma{65.0f};    ///< rotor stalled; above the 57-59 mA open breakaway
   float circuit_ma{85.0f};  ///< board fault, evaluated on the frame PEAK
   float open_stop_ma{40.0f};///< endpoint, armed only past breakaway
@@ -213,6 +219,9 @@ struct CapContext {
   /// Open cap arms only once the free-travel baseline has settled, i.e. past
   /// the breakaway transient (measured at 57-59 mA for ~4 s on this actuator).
   bool open_cap_armed{false};
+  /// Closing past pin contact and the breakaway bump is not behind us yet:
+  /// popoff is raised to breakaway_ma.
+  bool pin_breakaway{false};
 };
 
 struct FrameStats {
@@ -267,7 +276,8 @@ constexpr FastTrip evaluate_cap_ladder(const CapLadder &cfg, const CapContext &c
       worst = FastTrip::STALL_CAP;
 
   if (!ctx.direction_is_open) {
-    if (detail::cap_step(counters.popoff, f.mean_ma > cfg.popoff_ma, cfg.popoff_frames))
+    const float popoff_ma = ctx.pin_breakaway ? cfg.breakaway_ma : cfg.popoff_ma;
+    if (detail::cap_step(counters.popoff, f.mean_ma > popoff_ma, cfg.popoff_frames))
       if (worst < FastTrip::CLOSE_POPOFF)
         worst = FastTrip::CLOSE_POPOFF;
     if (detail::cap_step(counters.seat, ctx.seat_phase && f.mean_ma > cfg.seat_ma,
@@ -381,8 +391,8 @@ class TrailingStepDetector {
 };
 
 constexpr bool cap_ladder_is_monotonic(const CapLadder &c) {
-  return c.seat_ma < c.popoff_ma && c.popoff_ma < c.stall_ma &&
-         c.stall_ma < c.circuit_ma;
+  return c.seat_ma < c.popoff_ma && c.popoff_ma <= c.breakaway_ma &&
+         c.breakaway_ma < c.stall_ma && c.stall_ma < c.circuit_ma;
 }
 
 /// A partially reordered ladder is not obviously safe, so a violation resets
@@ -393,6 +403,7 @@ constexpr CapLadder sanitize_cap_ladder(CapLadder c, float rail_trip_ma) {
     const CapLadder d{};
     c.seat_ma = d.seat_ma;
     c.popoff_ma = d.popoff_ma;
+    c.breakaway_ma = d.breakaway_ma;
     c.stall_ma = d.stall_ma;
     c.circuit_ma = d.circuit_ma;
     c.open_stop_ma = d.open_stop_ma;
@@ -403,6 +414,10 @@ constexpr CapLadder sanitize_cap_ladder(CapLadder c, float rail_trip_ma) {
     c.circuit_ma = hw_ceiling;
   if (c.stall_ma >= c.circuit_ma)
     c.stall_ma = c.circuit_ma - 1.0f;
+  if (c.breakaway_ma >= c.stall_ma)
+    c.breakaway_ma = c.stall_ma - 1.0f;
+  if (c.breakaway_ma < c.popoff_ma)
+    c.breakaway_ma = c.popoff_ma;
 
   c.seat_frames = static_cast<uint8_t>(sl_clamp_u32(c.seat_frames, 1, 8));
   c.popoff_frames = static_cast<uint8_t>(sl_clamp_u32(c.popoff_frames, 1, 8));
