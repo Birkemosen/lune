@@ -242,6 +242,29 @@ void test_close_popoff_is_ungated() {
   assert(feed(l, ctx, 37.0f, 40.0f, 2) == FastTrip::CLOSE_POPOFF);
 }
 
+void test_set_pin_breakaway_is_not_a_jam() {
+  // 1. sal z5 2026-12-03: a valve that stood open sets its pin; breaking it
+  // loose peaked at 35-37 mA and had blocked at up to 43 mA. Before the bump
+  // has passed, popoff steps up to the breakaway rung.
+  const CapLadder l{};
+  CapContext ctx = close_ctx();
+  ctx.pin_breakaway = true;
+  assert(feed(l, ctx, 43.0f, 45.0f, 10) == FastTrip::NONE);
+  assert(feed(l, ctx, 47.0f, 48.0f, 2) == FastTrip::CLOSE_POPOFF);
+  // Past the bump (or at the seat) the ordinary popoff applies again.
+  ctx.pin_breakaway = false;
+  assert(feed(l, ctx, 37.0f, 40.0f, 2) == FastTrip::CLOSE_POPOFF);
+  // Never above the stall rung, never below popoff.
+  CapLadder hi{};
+  hi.breakaway_ma = 80.0f;
+  assert(sanitize_cap_ladder(hi, 150.0f).breakaway_ma == CapLadder{}.breakaway_ma);
+  CapLadder lo{};
+  lo.popoff_ma = 40.0f;
+  lo.breakaway_ma = 38.0f;
+  const CapLadder fixed = sanitize_cap_ladder(lo, 150.0f);
+  assert(fixed.popoff_ma <= fixed.breakaway_ma && cap_ladder_is_monotonic(fixed));
+}
+
 void test_seat_cap_requires_a_seated_phase() {
   const CapLadder l{};
   CapContext ctx = close_ctx();
@@ -352,6 +375,7 @@ int main() {
 
   test_healthy_transient_fires_nothing();
   test_close_popoff_is_ungated();
+  test_set_pin_breakaway_is_not_a_jam();
   test_seat_cap_requires_a_seated_phase();
   test_open_cap_does_not_arm_during_breakaway();
   test_circuit_fault_wins_and_ignores_blanking();

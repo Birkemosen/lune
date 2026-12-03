@@ -757,6 +757,15 @@ MoveCeilingInputs Lv6ValveController::build_ceiling_inputs_(
     in.bootstrap_ms = motor_cfg_.generic_profile_runtime_limit_s * 1000u;
     in.bootstrap_counts = 0;  // no count ceiling for an uncharacterised actuator
   }
+  // A breakaway bump passed on this close: a stroke learned while the pin was
+  // set ended at the bump (1. sal z5: learned 1753, bump at ~1640, the seat
+  // past 2253), so it cannot size the ceiling. The plunger's travel budget does.
+  if (breakover_lift_ && zone == current_zone_ && !is_open && drive_to_endstop) {
+    in.learned_stroke_ms = 0;
+    in.learned_stroke_counts = 0;
+    if (hmip)
+      in.bootstrap_counts = std::max(in.bootstrap_counts, LEARN_CLOSE_CEILING_MAX_COUNTS);
+  }
   in.overrun_budget_ms = is_open ? motor_cfg_.open_overrun_budget_ms
                                  : motor_cfg_.close_overrun_budget_ms;
   in.overrun_budget_counts = is_open ? motor_cfg_.open_overrun_budget_counts
@@ -1935,6 +1944,7 @@ bool Lv6ValveController::start_motor_(uint8_t zone, MotorDirection dir, bool ove
   pin_anchor_ma_ = 0.0f;
   seat_rise_.reset();
   seal_count_ = 0;
+  breakover_lift_ = false;
   xSemaphoreTake(telemetry_mutex_, portMAX_DELAY);
   close_seating_learned_ = telemetry_[zone].contact_to_stop_close_ripples > 0;
   xSemaphoreGive(telemetry_mutex_);
@@ -2355,6 +2365,12 @@ void Lv6ValveController::process_tick_() {
       bits |= 0x04;
     if (open_fast_cap_armed_)
       bits |= 0x08;
+    // Past pin contact and before the bump has passed (or the seat rise armed
+    // by distance), a set pin breaking loose is not a jam: popoff steps up to
+    // the breakaway rung.
+    if (rev33_backend_ != nullptr && current_dir_ == MotorDirection::CLOSE &&
+        stroke_.contact_seen() && !seat_rise_.armed())
+      bits |= 0x10;
     cap_ctx_.store(bits, std::memory_order_release);
   }
 
@@ -3192,6 +3208,18 @@ void Lv6ValveController::detect_endstop_() {
       const uint32_t count = live_ripple_count_.load(std::memory_order_relaxed);
       seat_rise_.observe(motor_run_time_ms_, count, current_filtered_ma_,
                          stroke_.contact_count(), move_baseline_set_ ? move_baseline_ma_ : 0.0f);
+      if (seat_rise_.broke_over() && !breakover_lift_ &&
+          (drive_to_endstop_active_ || calibrating_)) {
+        breakover_lift_ = true;
+        const MoveCeiling before = move_limit_;
+        refresh_move_limit_(0);
+        // Only ever raises: a lift cannot shorten a move already under way.
+        move_limit_.limit_counts = std::max(move_limit_.limit_counts, before.limit_counts);
+        move_limit_.limit_ms = std::max(move_limit_.limit_ms, before.limit_ms);
+        ESP_LOGI(TAG, "Motor %d pin broke loose at %" PRIu32 " counts (%.1f mA): seat searched past it, "
+                      "ceiling %" PRIu32 " counts", current_zone_ + 1, count, current_filtered_ma_,
+                 move_limit_.limit_counts);
+      }
       if (seat_rise_.tripped() && seal_count_ == 0) {
         seal_count_ = std::max<uint32_t>(count, 1);
         const uint32_t depth = count > stroke_.contact_count() ? count - stroke_.contact_count() : 0;
@@ -3910,6 +3938,7 @@ void Lv6ValveController::run_ripple_task_() {
           ctx.past_blanking = (bits & 0x02) != 0;
           ctx.seat_phase = (bits & 0x04) != 0;
           ctx.open_cap_armed = (bits & 0x08) != 0;
+          ctx.pin_breakaway = (bits & 0x10) != 0;
           FrameStats fs{};
           fs.mean_ma = latest_current_ma_;
           fs.peak_ma = peak_ma;
