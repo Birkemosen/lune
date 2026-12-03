@@ -760,7 +760,10 @@ MoveCeilingInputs Lv6ValveController::build_ceiling_inputs_(
   // A breakaway bump passed on this close: a stroke learned while the pin was
   // set ended at the bump (1. sal z5: learned 1753, bump at ~1640, the seat
   // past 2253), so it cannot size the ceiling. The plunger's travel budget does.
-  if (breakover_lift_ && zone == current_zone_ && !is_open && drive_to_endstop) {
+  // Only for the move under way: the flag outlives the stop, and the pre-move
+  // check of the zone's next close (re-home before an open) read the zeroed
+  // stroke as "not calibrated" and queued a relearn after every relearn.
+  if (breakover_lift_ && motor_turning_ && zone == current_zone_ && !is_open && drive_to_endstop) {
     in.learned_stroke_ms = 0;
     in.learned_stroke_counts = 0;
     if (hmip)
@@ -2367,9 +2370,13 @@ void Lv6ValveController::process_tick_() {
       bits |= 0x08;
     // Past pin contact and before the bump has passed (or the seat rise armed
     // by distance), a set pin breaking loose is not a jam: popoff steps up to
-    // the breakaway rung.
+    // the breakaway rung. Only a pin the plunger had let go of can have set, so
+    // a close that meets the pin without free travel first (a re-home from a
+    // partly open valve, the seat within reach) keeps the ordinary popoff -
+    // stueetage z6 pressed its seat to 41.8 mA under the breakaway rung.
     if (rev33_backend_ != nullptr && current_dir_ == MotorDirection::CLOSE &&
-        stroke_.contact_seen() && !seat_rise_.armed())
+        stroke_.contact_seen() && !seat_rise_.armed() &&
+        stroke_.contact_count() >= StrokeLearningConfig{}.min_free_ripples)
       bits |= 0x10;
     cap_ctx_.store(bits, std::memory_order_release);
   }
