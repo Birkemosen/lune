@@ -760,7 +760,10 @@ MoveCeilingInputs Lv6ValveController::build_ceiling_inputs_(
   // A breakaway bump passed on this close: a stroke learned while the pin was
   // set ended at the bump (1. sal z5: learned 1753, bump at ~1640, the seat
   // past 2253), so it cannot size the ceiling. The plunger's travel budget does.
-  if (breakover_lift_ && zone == current_zone_ && !is_open && drive_to_endstop) {
+  // Only for the move under way: the flag outlives the stop, and the pre-move
+  // check of the zone's next close (re-home before an open) read the zeroed
+  // stroke as "not calibrated" and queued a relearn after every relearn.
+  if (breakover_lift_ && motor_turning_ && zone == current_zone_ && !is_open && drive_to_endstop) {
     in.learned_stroke_ms = 0;
     in.learned_stroke_counts = 0;
     if (hmip)
