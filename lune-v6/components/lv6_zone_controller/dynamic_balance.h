@@ -47,6 +47,7 @@ struct Params {
   float supply_c{NAN};        ///< Manifold supply temperature (NaN: unknown, no heat moving)
   bool idle{false};           ///< Heat source not running (Touch): static balance, see distribute
   float move_on_k{MOVE_ON_K}; ///< Supply this far below the room starts heat moving
+  bool yield_at_target{false}; ///< Touch: a room on another manifold is cold (load_factor)
 };
 
 /// Temperature a rising room is expected to reach one floor lag ahead: the floor keeps
@@ -65,11 +66,15 @@ inline float control_temp_c(const Loop &l) { return std::isfinite(l.lead_c) ? l.
 
 /// Load factor from the room's error: 1 at least one band below target, G_MIN at
 /// target + margin, linear between. No temperature → 1 (statically balanced).
+/// While Touch says a room on another manifold is cold (yield_at_target), G_MIN is
+/// reached at the target itself: a room at its target counts as cold to the fill, so it
+/// took the manifold's flow at about half load (stueetage 2026-11-27: Køkken 21.9 and
+/// Pejsestue 22.0 at 45 % on PEX20 while Soveværelse upstairs was 1 K cold).
 inline float load_factor(float temp_c, float setpoint_c, const Params &p) {
   if (!std::isfinite(temp_c) || !std::isfinite(setpoint_c))
     return 1.0f;
   const float band = std::max(0.1f, p.comfort_band_c);
-  const float margin = std::max(0.1f, p.overheat_margin_c);
+  const float margin = p.yield_at_target ? 0.0f : std::max(0.1f, p.overheat_margin_c);
   const float e = setpoint_c - temp_c;  // + = cold
   if (e >= band)
     return 1.0f;

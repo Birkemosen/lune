@@ -37,6 +37,16 @@ static void test_load_factor() {
   expect_near(load_factor(21.0f, 21.0f, p), at_target, 1e-4f, "load: at target, linear");
   expect_near(load_factor(NAN, 21.0f, p), 1.0f, 1e-4f, "load: no temperature → 1");
   expect(load_factor(21.2f, 21.0f, p) < load_factor(21.1f, 21.0f, p), "load: falls as the room warms");
+
+  // Touch: a room on another manifold is cold → G_MIN already at the target.
+  Params y{0.5f, 0.3f, 0.0f};
+  y.yield_at_target = true;
+  expect_near(load_factor(22.0f, 22.0f, y), G_MIN, 1e-4f, "yield: at target → G_MIN");
+  expect_near(load_factor(22.2f, 22.0f, y), G_MIN, 1e-4f, "yield: above target → G_MIN");
+  expect_near(load_factor(21.9f, 22.0f, y), G_MIN + 0.2f * (1.0f - G_MIN), 1e-4f, "yield: 0.1 below, linear");
+  expect_near(load_factor(21.5f, 22.0f, y), 1.0f, 1e-4f, "yield: one band below → 1");
+  y.yield_at_target = false;
+  expect(load_factor(22.0f, 22.0f, y) > 0.5f, "no yield: at target keeps about half load");
 }
 
 static void test_closed_latch() {
