@@ -354,7 +354,7 @@ older clients ignore):
 - Floor / UA / τ priors per
   [`lune_room_physics_contract_v1.md`](../../shared/contracts/lune_room_physics_contract_v1.md):
   `area_m2`, `exterior_walls`, `floor.{slab_type,covering,active_thickness_cm,r_m2k_per_w,c_slab_kwh_per_k,unset}`,
-  `ua_prior_w_per_k`, `ua_learned_*`, `ua_effective_w_per_k`, `ua_source`, `tau_prior_h`, `tau_learned_h` (null until learned), `warnings`
+  `ua_prior_w_per_k`, `ua_learned_*`, `ua_scope` (`loop`|`group`; a V6 that reports it supports the scope contract), `ua_effective_w_per_k`, `ua_source`, `tau_prior_h`, `tau_learned_h` (null until learned), `warnings`
 - Legacy aliases `ua_w_per_k` / `thermal_mass_kwh_per_k` / `tau_h` remain when present
 - `return_c` — zone return probe °C when mapped, else null.
 - `loop_share_pct` — flow-allocator share of total opening (0–100), Σ ≈ 100 across enabled zones.
@@ -432,6 +432,14 @@ covering, thickness, and optional R override. Bumps zone config revision.
 
 Coordinator authority key (same as `setpoint-command`). Persists learned UA when
 inside 0.2–5× prior; rejects and logs otherwise.
+
+Optional `"scope": "loop" | "group"` (absent = `loop`; anything else → 400 `invalid_scope`).
+`group` means `ua_w_per_k` is the TOTAL for the loop's sync group, which Touch posts to every
+member loop. The value and scope are stored together (zone blob v7; older data reads as
+`loop`). With scope `group` a loop uses value / group members wherever it uses its learned UA
+(effective UA, flow recommendation, house weighting), and the 0.2–5× check compares the total
+with the SUM of the members' priors. Changing or dissolving a sync group clears the learned UA
+and scope of the loops whose group changed.
 
 ### `POST /api/v1/physics/house`
 

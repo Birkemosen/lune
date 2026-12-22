@@ -508,12 +508,15 @@ HousePhysicsConfig Lv6ConfigStore::get_house_physics() const {
 
 void Lv6ConfigStore::update_groups(const GroupsConfig &groups) {
   if (mutex_ == nullptr) {
+    group_model::clear_group_ua_for_changed_loops(config_.groups, groups, config_.zones);
     config_.groups = groups;
     group_model::apply_sync_mirror(config_.groups, config_.zones);
     mark_dirty();
     return;
   }
   xSemaphoreTake(mutex_, portMAX_DELAY);
+  // A group-scope learned UA belongs to the old group: drop it where membership changed.
+  group_model::clear_group_ua_for_changed_loops(config_.groups, groups, config_.zones);
   config_.groups = groups;
   group_model::apply_sync_mirror(config_.groups, config_.zones);
   xSemaphoreGive(mutex_);
@@ -922,6 +925,21 @@ bool Lv6ConfigStore::load_zone_config_(nvs_handle_t handle) {
     ESP_LOGI(TAG, "Zone config restored from durable key (v%" PRIu32 ")", version);
     if (lifted > 0)
       ESP_LOGI(TAG, "Max. opening 90 %% -> 100 %% on %u zone(s)", static_cast<unsigned>(lifted));
+    return true;
+  }
+
+  // v6 → v7 append-only migration: every field is kept, ua_scope = loop (what a
+  // stored learned UA always meant before the field existed).
+  if (zone_config_blob_is_v6(version, read_size)) {
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    for (uint8_t i = 0; i < NUM_ZONES; i++) {
+      ZoneConfig z{};
+      memcpy(&z, blob.data() + sizeof(uint32_t) + i * ZONE_CONFIG_V6_SIZE, ZONE_CONFIG_V6_SIZE);
+      z.ua_scope = UaScope::LOOP;
+      config_.zones[i] = z;
+    }
+    xSemaphoreGive(mutex_);
+    ESP_LOGI(TAG, "Zone config migrated v6→v7 from durable key");
     return true;
   }
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../lv6_config_store/group_model.h"
 #include "../lv6_config_store/lv6_types.h"
 
 #include <algorithm>
@@ -144,7 +145,15 @@ inline bool learned_tau_in_range(float learned_h, float prior_h) {
   return learned_h >= TAU_REL_MIN * prior_h && learned_h <= TAU_REL_MAX * prior_h;
 }
 
-inline Estimate estimate(const ZoneConfig &z, const HousePhysicsConfig &house = HousePhysicsConfig{}) {
+/// What a group-scope learned UA is divided / checked against: the loop count of
+/// the sync group and the SUM of its members' priors (0 = not known -> own prior).
+struct GroupUa {
+  uint8_t members{1};
+  float prior_sum_w_per_k{0.0f};
+};
+
+inline Estimate estimate(const ZoneConfig &z, const HousePhysicsConfig &house = HousePhysicsConfig{},
+                         const GroupUa &grp = GroupUa{}) {
   Estimate out{};
   out.floor_unset = (z.slab_type == SlabType::UNSET || z.covering == CoveringType::UNSET);
 
@@ -175,14 +184,21 @@ inline Estimate estimate(const ZoneConfig &z, const HousePhysicsConfig &house = 
   out.ua_learned_w_per_k = z.ua_learned_w_per_k;
   out.ua_source = "prior";
   float ua_src = out.ua_prior_w_per_k;
+  // scope "group": the stored value is the sync group's total. One loop uses
+  // value / members, and plausibility compares the total with the summed priors.
+  const bool group_scope = z.ua_scope == UaScope::GROUP;
+  const float members = group_scope ? static_cast<float>(std::max<uint8_t>(grp.members, 1)) : 1.0f;
+  const float prior_cmp = (group_scope && grp.prior_sum_w_per_k > 0.0f) ? grp.prior_sum_w_per_k
+                          : group_scope ? out.ua_prior_w_per_k * members
+                                        : out.ua_prior_w_per_k;
   const bool learned_ok =
       std::isfinite(z.ua_learned_w_per_k) && z.ua_learned_w_per_k > 0.0f &&
       std::isfinite(z.ua_learned_confidence) &&
       z.ua_learned_confidence >= UA_LEARNED_CONFIDENCE_MIN &&
       z.ua_learned_observed_days >= UA_LEARNED_DAYS_MIN &&
-      learned_ua_in_range(z.ua_learned_w_per_k, out.ua_prior_w_per_k);
+      learned_ua_in_range(z.ua_learned_w_per_k, prior_cmp);
   if (learned_ok) {
-    ua_src = z.ua_learned_w_per_k;
+    ua_src = z.ua_learned_w_per_k / members;
     out.ua_source = "learned";
   }
 
@@ -232,6 +248,35 @@ inline float c_slab_eff_kwh_per_k(const ZoneConfig &z, const Estimate &e) {
     factor = std::clamp(c_learned / e.c_zone_kwh_per_k, 0.5f, 2.0f);
   }
   return e.c_slab_kwh_per_k * factor;
+}
+
+/// Group context of `loop` for estimate(): member count and summed priors.
+inline GroupUa group_ua_for_loop(const ZoneConfig zones[NUM_ZONES], const GroupsConfig &groups,
+                                 const HousePhysicsConfig &house, uint8_t loop) {
+  GroupUa g{};
+  if (loop >= NUM_ZONES)
+    return g;
+  const uint8_t mask = group_model::group_mask_of_loop(groups, loop);
+  const float u_base = std::isfinite(house.u_base) ? house.u_base : DEFAULT_U_BASE;
+  const float u_wall = std::isfinite(house.u_wall) ? house.u_wall : DEFAULT_U_WALL;
+  uint8_t n = 0;
+  float sum = 0.0f;
+  for (uint8_t m = 0; m < NUM_ZONES; m++) {
+    if ((mask & (1u << m)) == 0)
+      continue;
+    n++;
+    const float a = std::isfinite(zones[m].area_m2) ? std::max(0.0f, zones[m].area_m2) : 0.0f;
+    sum += ua_prior_w_per_k(a, zones[m].exterior_walls, u_base, u_wall);
+  }
+  g.members = n < 1 ? 1 : n;
+  g.prior_sum_w_per_k = sum;
+  return g;
+}
+
+/// estimate() for loop `loop` of a config, group-aware.
+inline Estimate estimate_for_loop(const ZoneConfig zones[NUM_ZONES], const GroupsConfig &groups,
+                                  const HousePhysicsConfig &house, uint8_t loop) {
+  return estimate(zones[loop], house, group_ua_for_loop(zones, groups, house, loop));
 }
 
 }  // namespace lv6::thermal_model

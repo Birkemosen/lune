@@ -1,6 +1,8 @@
 #include "../../components/lv6_config_store/group_model.h"
 
 #include <cassert>
+#include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 
@@ -53,6 +55,72 @@ int main() {
     }
   }
   assert(found);
+
+  // ua_scope: a group-scope learned UA is cleared where the group changed.
+  {
+    ZoneConfig z[lv6::NUM_ZONES]{};
+    GroupsConfig before{};
+    before.groups[0].primary_loop = 0;
+    before.groups[0].member_mask = (1u << 1);
+    std::strncpy(before.groups[0].group_id, "g1", sizeof(before.groups[0].group_id));
+    for (int i = 0; i < 3; i++) {
+      z[i].ua_learned_w_per_k = 40.0f;
+      z[i].ua_learned_confidence = 0.8f;
+      z[i].ua_learned_observed_days = 9;
+      z[i].ua_learned_ts_epoch_s = 123;
+    }
+    z[0].ua_scope = z[1].ua_scope = lv6::UaScope::GROUP;  // grouped pair
+    z[2].ua_scope = lv6::UaScope::LOOP;                   // single loop, own value
+    assert(lv6::group_model::group_member_count(before, 1) == 2);
+    assert(lv6::group_model::group_member_count(before, 2) == 1);
+
+    // Unchanged groups: nothing cleared.
+    assert(lv6::group_model::clear_group_ua_for_changed_loops(before, before, z) == 0);
+    assert(z[0].ua_learned_w_per_k == 40.0f);
+
+    // Z3 joins the group: the pair's old total no longer fits; Z3's loop value stays.
+    GroupsConfig grown = before;
+    grown.groups[0].member_mask |= (1u << 2);
+    assert(lv6::group_model::clear_group_ua_for_changed_loops(before, grown, z) == 2);
+    for (int i = 0; i < 2; i++) {
+      assert(std::isnan(z[i].ua_learned_w_per_k) && std::isnan(z[i].ua_learned_confidence));
+      assert(z[i].ua_learned_observed_days == 0 && z[i].ua_learned_ts_epoch_s == 0);
+      assert(z[i].ua_scope == lv6::UaScope::LOOP);
+    }
+    assert(z[2].ua_learned_w_per_k == 40.0f && z[2].ua_scope == lv6::UaScope::LOOP);
+
+    // Dissolved group: members with group scope are cleared too.
+    z[0].ua_learned_w_per_k = 50.0f;
+    z[0].ua_scope = lv6::UaScope::GROUP;
+    GroupsConfig none{};
+    assert(lv6::group_model::clear_group_ua_for_changed_loops(before, none, z) == 1);
+    assert(std::isnan(z[0].ua_learned_w_per_k) && z[0].ua_scope == lv6::UaScope::LOOP);
+  }
+
+  // Stored layout: v7 appends ua_scope; a v6 blob (prefix) still matches, scope zero = loop.
+  {
+    static_assert(static_cast<uint8_t>(lv6::UaScope::LOOP) == 0, "old data must read as loop");
+    static_assert(lv6::ZONE_CONFIG_V6_SIZE == offsetof(ZoneConfig, ua_scope), "v6 prefix");
+    static_assert(lv6::ZONE_CONFIG_V6_SIZE < sizeof(ZoneConfig), "v7 is larger than v6");
+    assert(lv6::zone_config_blob_is_current(lv6::ZONE_CONFIG_VERSION,
+                                            sizeof(uint32_t) + sizeof(ZoneConfig) * lv6::NUM_ZONES));
+    assert(lv6::zone_config_blob_is_v6(6, sizeof(uint32_t) + lv6::ZONE_CONFIG_V6_SIZE * lv6::NUM_ZONES));
+    assert(!lv6::zone_config_blob_is_current(6, sizeof(uint32_t) + lv6::ZONE_CONFIG_V6_SIZE * lv6::NUM_ZONES));
+    // The migration copies the v6 prefix into a default struct: every field survives.
+    ZoneConfig old{};
+    old.area_m2 = 17.0f; old.setpoint_c = 22.5f; old.ua_learned_w_per_k = 31.0f; old.tau_learned_h = 55.0f;
+    old.solar_gain = 0.25f;
+    ZoneConfig migrated{};
+    std::memcpy(&migrated, &old, lv6::ZONE_CONFIG_V6_SIZE);
+    assert(migrated.area_m2 == 17.0f && migrated.setpoint_c == 22.5f &&
+           migrated.ua_learned_w_per_k == 31.0f && migrated.tau_learned_h == 55.0f &&
+           migrated.solar_gain == 0.25f);
+    assert(migrated.ua_scope == lv6::UaScope::LOOP);
+    assert(std::strcmp(lv6::ua_scope_to_string(lv6::UaScope::GROUP), "group") == 0);
+    lv6::UaScope sc{};
+    assert(lv6::ua_scope_from_string("group", &sc) && sc == lv6::UaScope::GROUP);
+    assert(!lv6::ua_scope_from_string("house", &sc));
+  }
 
   std::puts("Group model tests passed.");
   return 0;

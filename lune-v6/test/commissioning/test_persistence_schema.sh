@@ -7,8 +7,10 @@ store="$repo_root/components/lv6_config_store/lv6_config_store.cpp"
 
 # Layout changes must migrate or reject old blobs. Room physics contract v1 lives
 # on V6 (ZoneConfig v6); cross-manifold rooms and weather stay on Touch.
-grep -qE 'ZONE_CONFIG_VERSION = 6' "$types"
+grep -qE 'ZONE_CONFIG_VERSION = 7' "$types"
+grep -qE 'ZONE_CONFIG_VERSION_V6 = 6' "$types"
 grep -qE 'ZONE_CONFIG_VERSION_V5 = 5' "$types"
+grep -q 'zone_config_blob_is_v6' "$store"
 grep -qE 'HOUSE_PHYSICS_CONFIG_VERSION = 1' "$types"
 grep -qE 'GROUPS_CONFIG_VERSION = 1' "$types"
 grep -qE 'SYSTEM_CONFIG_VERSION = 5' "$types"
