@@ -1987,7 +1987,7 @@ void Lv6ZoneController::update_preheat_absorb_(const DeviceConfig &cfg,
     if (gi >= 0 && cfg.groups.groups[gi].member_mask != 0 &&
         cfg.groups.groups[gi].primary_loop != static_cast<int8_t>(i))
       continue;
-    const auto th = thermal_model::estimate(cfg.zones[i], cfg.house_physics);
+    const auto th = thermal_model::estimate_for_loop(cfg.zones, cfg.groups, cfg.house_physics, i);
     float ua = th.ua_effective_w_per_k > 0.0f ? th.ua_effective_w_per_k : cfg.zones[i].area_m2;
     if (gi >= 0 && cfg.groups.groups[gi].member_mask != 0) {
       ua = 0.0f;
@@ -1995,7 +1995,7 @@ void Lv6ZoneController::update_preheat_absorb_(const DeviceConfig &cfg,
       for (uint8_t m = 0; m < NUM_ZONES; m++) {
         if ((mask & (1u << m)) == 0)
           continue;
-        const auto thm = thermal_model::estimate(cfg.zones[m], cfg.house_physics);
+        const auto thm = thermal_model::estimate_for_loop(cfg.zones, cfg.groups, cfg.house_physics, m);
         ua += thm.ua_effective_w_per_k > 0.0f ? thm.ua_effective_w_per_k : cfg.zones[m].area_m2;
       }
     }

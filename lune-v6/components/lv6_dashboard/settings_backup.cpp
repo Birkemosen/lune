@@ -792,6 +792,8 @@ size_t write_export_json(char *out, size_t out_cap, const lv6::DeviceConfig &cfg
       b.addf(",");
       b.key_int("ua_learned_ts_epoch_s", z.ua_learned_ts_epoch_s);
       b.addf(",");
+      b.key_str("ua_scope", lv6::ua_scope_to_string(z.ua_scope));
+      b.addf(",");
     }
     if (std::isfinite(z.tau_learned_h)) {
       b.key_num("tau_learned_h", z.tau_learned_h);
@@ -1238,10 +1240,22 @@ ImportResult apply_import_json(const char *json, lv6::DeviceConfig &cfg, bool re
       apply_float(z_json, "active_thickness_cm", z.active_thickness_cm, 0.0, 15.0, result.applied);
       apply_float(z_json, "r_override_m2k_per_w", z.r_override_m2k_per_w, 0.0, 0.25, result.applied);
       apply_float(z_json, "ua_weight_override", z.ua_weight_override, 0.25, 4.0, result.applied);
-      apply_float(z_json, "ua_learned_w_per_k", z.ua_learned_w_per_k, 0.0, 500.0, result.applied);
+      const bool has_ua_learned =
+          apply_float(z_json, "ua_learned_w_per_k", z.ua_learned_w_per_k, 0.0, 500.0, result.applied);
       apply_float(z_json, "ua_learned_confidence", z.ua_learned_confidence, 0.0, 1.0, result.applied);
       apply_int(z_json, "ua_learned_observed_days", z.ua_learned_observed_days, 0, 3650, result.applied);
       apply_int(z_json, "ua_learned_ts_epoch_s", z.ua_learned_ts_epoch_s, 0, 4102444800u, result.applied);
+      {
+        // A backup without ua_scope (older firmware) holds a per-loop learned UA.
+        lv6::UaScope us = lv6::UaScope::LOOP;
+        if (read_enum_str(z_json, "ua_scope", text, sizeof(text)) &&
+            lv6::ua_scope_from_string(text, &us)) {
+          z.ua_scope = us;
+          result.applied++;
+        } else if (has_ua_learned) {
+          z.ua_scope = lv6::UaScope::LOOP;
+        }
+      }
       apply_float(z_json, "tau_learned_h", z.tau_learned_h, 4.0, 400.0, result.applied);
       apply_float(z_json, "wind_exposure", z.wind_exposure, 0.0, 1.0, result.applied);
       apply_float(z_json, "solar_gain", z.solar_gain, 0.0, 1.0, result.applied);

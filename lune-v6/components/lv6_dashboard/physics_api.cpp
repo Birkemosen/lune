@@ -178,6 +178,9 @@ void LV6Dashboard::handle_groups_(AsyncWebServerRequest *request) {
   }
   const auto groups = this->config_store_->get_groups();
   const auto house = this->config_store_->get_house_physics();
+  lv6::ZoneConfig all_zones[lv6::NUM_ZONES];
+  for (uint8_t k = 0; k < lv6::NUM_ZONES; k++)
+    all_zones[k] = this->config_store_->get_zone_config(k);
   char *buf = this->json_buf_;
   size_t off = 0;
   appendf_phys(buf, JSON_BUF_SIZE, off, "{\"ok\":true,\"version\":\"v1\",\"data\":{\"groups\":[");
@@ -193,7 +196,8 @@ void LV6Dashboard::handle_groups_(AsyncWebServerRequest *request) {
       if ((mask & (1u << i)) == 0)
         continue;
       const auto z = this->config_store_->get_zone_config(i);
-      const auto th = lv6::thermal_model::estimate(z, house);
+      const auto th = lv6::thermal_model::estimate(
+          z, house, lv6::thermal_model::group_ua_for_loop(all_zones, groups, house, i));
       area += z.area_m2;
       ua += th.ua_effective_w_per_k > 0.0f ? th.ua_effective_w_per_k : 0.0f;
       c_slab += std::isfinite(th.c_slab_kwh_per_k) ? th.c_slab_kwh_per_k : 0.0f;
@@ -233,7 +237,7 @@ void LV6Dashboard::handle_groups_(AsyncWebServerRequest *request) {
     const auto z = this->config_store_->get_zone_config(i);
     if (!z.enabled)
       continue;
-    const auto th = lv6::thermal_model::estimate(z, house);
+    const auto th = lv6::thermal_model::estimate_for_loop(all_zones, groups, house, i);
     char gid[8];
     lv6::group_model::make_default_group_id(gid, sizeof(gid), i);
     appendf_phys(buf, JSON_BUF_SIZE, off,
@@ -571,7 +575,11 @@ void LV6Dashboard::handle_zone_physics_(AsyncWebServerRequest *request, uint8_t 
   }
   this->config_store_->update_zone(zi, z);
   if (this->data_revision_ != UINT32_MAX) this->data_revision_++;
-  const auto th = lv6::thermal_model::estimate(z, this->config_store_->get_house_physics());
+  lv6::ZoneConfig all_zones[lv6::NUM_ZONES];
+  for (uint8_t k = 0; k < lv6::NUM_ZONES; k++)
+    all_zones[k] = this->config_store_->get_zone_config(k);
+  const auto th = lv6::thermal_model::estimate_for_loop(
+      all_zones, this->config_store_->get_groups(), this->config_store_->get_house_physics(), zi);
   char *buf = this->json_buf_;
   size_t off = 0;
   appendf_phys(buf, JSON_BUF_SIZE, off, "{\"ok\":true,\"version\":\"v1\",\"data\":{\"warnings\":[");
@@ -627,14 +635,35 @@ void LV6Dashboard::handle_zone_ua_learned_(AsyncWebServerRequest *request, uint8
   parse_float_field(body, "confidence", &confidence, &p);
   parse_int_field(body, "observed_days", &days, &p);
   parse_int_field(body, "ts_epoch_s", &ts_epoch, &p);
+  // Scope: absent = "loop" (older Touch); anything but loop|group is refused.
+  lv6::UaScope scope = lv6::UaScope::LOOP;
+  {
+    char scope_text[16]{};
+    bool has_scope = false;
+    parse_string_field(body, "scope", scope_text, sizeof(scope_text), &has_scope);
+    if (has_scope && !lv6::ua_scope_from_string(scope_text, &scope)) {
+      this->send_v1_(request, 400, "invalid_scope", "scope must be loop or group");
+      return;
+    }
+  }
 
   const uint8_t zi = static_cast<uint8_t>(zone - 1);
   auto z = this->config_store_->get_zone_config(zi);
   const auto house = this->config_store_->get_house_physics();
+  const auto groups = this->config_store_->get_groups();
+  lv6::ZoneConfig all_zones[lv6::NUM_ZONES];
+  for (uint8_t k = 0; k < lv6::NUM_ZONES; k++)
+    all_zones[k] = this->config_store_->get_zone_config(k);
+  const auto grp = lv6::thermal_model::group_ua_for_loop(all_zones, groups, house, zi);
   const auto th = lv6::thermal_model::estimate(z, house);
-  if (!lv6::thermal_model::learned_ua_in_range(ua, th.ua_prior_w_per_k)) {
-    ESP_LOGW(PHYS_TAG, "Rejected ua-learned zone %u: ua=%.2f prior=%.2f (outside 0.2–5×)",
-             zone, ua, th.ua_prior_w_per_k);
+  // A group total is checked against the SUM of the members' priors, a loop value
+  // against the loop's own prior.
+  const float prior_cmp = (scope == lv6::UaScope::GROUP && grp.prior_sum_w_per_k > 0.0f)
+                              ? grp.prior_sum_w_per_k
+                              : th.ua_prior_w_per_k;
+  if (!lv6::thermal_model::learned_ua_in_range(ua, prior_cmp)) {
+    ESP_LOGW(PHYS_TAG, "Rejected ua-learned zone %u: ua=%.2f scope=%s prior=%.2f (outside 0.2–5×)",
+             zone, ua, lv6::ua_scope_to_string(scope), prior_cmp);
     this->send_v1_(request, 400, "ua_out_of_range", "Learned UA outside 0.2–5× prior");
     return;
   }
@@ -643,6 +672,7 @@ void LV6Dashboard::handle_zone_ua_learned_(AsyncWebServerRequest *request, uint8
     return;
   }
   z.ua_learned_w_per_k = ua;
+  z.ua_scope = scope;
   z.ua_learned_confidence = confidence;
   z.ua_learned_observed_days = static_cast<uint16_t>(std::clamp(days, 0L, 3650L));
   z.ua_learned_ts_epoch_s = static_cast<uint32_t>(ts_epoch > 0 ? ts_epoch : now_s);

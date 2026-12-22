@@ -125,6 +125,59 @@ int main() {
     assert(strcmp(e3.ua_source, "prior") == 0);
   }
 
+  // Group-scope learned UA: the value is the group total (contract ua_scope).
+  {
+    ZoneConfig zs[lv6::NUM_ZONES]{};
+    zs[0] = make_zone(21.5f, 3, SlabType::CAST_CONCRETE, 0.0f, CoveringType::TILE_STONE);
+    zs[1] = make_zone(21.5f, 3, SlabType::CAST_CONCRETE, 0.0f, CoveringType::TILE_STONE);
+    const float prior = estimate(zs[0], house).ua_prior_w_per_k;
+    lv6::GroupsConfig groups{};
+    groups.groups[0].primary_loop = 0;
+    groups.groups[0].member_mask = 1u << 1;
+    std::strncpy(groups.groups[0].group_id, "g1", sizeof(groups.groups[0].group_id));
+    for (int i = 0; i < 2; i++) {
+      zs[i].ua_learned_confidence = 0.8f;
+      zs[i].ua_learned_observed_days = 10;
+    }
+
+    // The incident: 76.9 W/K on both loops. As "loop" each counts in full (153.8 summed);
+    // as "group" each loop carries half and the sum is the total.
+    zs[0].ua_learned_w_per_k = zs[1].ua_learned_w_per_k = 2.0f * prior * 1.4f;
+    zs[0].ua_scope = zs[1].ua_scope = lv6::UaScope::GROUP;
+    auto g0 = lv6::thermal_model::estimate_for_loop(zs, groups, house, 0);
+    auto g1 = lv6::thermal_model::estimate_for_loop(zs, groups, house, 1);
+    assert(strcmp(g0.ua_source, "learned") == 0);
+    expect_near(g0.ua_effective_w_per_k, prior * 1.4f, 0.05f, "group share loop 1");
+    expect_near(g0.ua_effective_w_per_k + g1.ua_effective_w_per_k, 2.0f * prior * 1.4f, 0.05f,
+                "group shares sum to total");
+    expect_near(g0.ua_learned_w_per_k, 2.0f * prior * 1.4f, 0.05f, "stored value reported as is");
+
+    zs[0].ua_scope = zs[1].ua_scope = lv6::UaScope::LOOP;
+    auto l0 = lv6::thermal_model::estimate_for_loop(zs, groups, house, 0);
+    expect_near(l0.ua_effective_w_per_k, 2.0f * prior * 1.4f, 0.05f, "loop scope uses the value whole");
+
+    // Plausibility compares the total with the SUM of the priors: 8x one prior is
+    // 4x the pair's (accepted as a group total), but beyond 5x as a loop value.
+    zs[0].ua_learned_w_per_k = 8.0f * prior;
+    zs[0].ua_scope = lv6::UaScope::GROUP;
+    assert(strcmp(lv6::thermal_model::estimate_for_loop(zs, groups, house, 0).ua_source, "learned") == 0);
+    zs[0].ua_scope = lv6::UaScope::LOOP;
+    assert(strcmp(lv6::thermal_model::estimate_for_loop(zs, groups, house, 0).ua_source, "prior") == 0);
+    // 12x the pair's prior is out of range as a group total.
+    zs[0].ua_learned_w_per_k = 12.0f * prior;
+    zs[0].ua_scope = lv6::UaScope::GROUP;
+    assert(strcmp(lv6::thermal_model::estimate_for_loop(zs, groups, house, 0).ua_source, "prior") == 0);
+
+    // Ungrouped loop with group scope: one member, value whole.
+    zs[2] = make_zone(21.5f, 3, SlabType::CAST_CONCRETE, 0.0f, CoveringType::TILE_STONE);
+    zs[2].ua_learned_w_per_k = prior * 1.4f;
+    zs[2].ua_learned_confidence = 0.8f;
+    zs[2].ua_learned_observed_days = 10;
+    zs[2].ua_scope = lv6::UaScope::GROUP;
+    expect_near(lv6::thermal_model::estimate_for_loop(zs, groups, house, 2).ua_effective_w_per_k,
+                prior * 1.4f, 0.05f, "singleton group scope");
+  }
+
   // Unset covering computes as parquet_laminate for R
   {
     ZoneConfig z = make_zone(10.0f, 0, SlabType::CAST_CONCRETE, 0.0f, CoveringType::UNSET);

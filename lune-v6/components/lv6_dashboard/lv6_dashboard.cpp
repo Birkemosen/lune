@@ -2278,9 +2278,12 @@ void LV6Dashboard::handle_zones_(AsyncWebServerRequest *request) {
     char max_offset[24];
     format_float_token(max_offset, sizeof(max_offset), snap->zones[i].max_offset_c, 2);
     lv6::HousePhysicsConfig house{};
-    if (this->config_store_)
+    lv6::GroupsConfig ua_groups{};
+    if (this->config_store_) {
       house = this->config_store_->get_house_physics();
-    const auto th = lv6::thermal_model::estimate(snap->zones[i], house);
+      ua_groups = this->config_store_->get_groups();
+    }
+    const auto th = lv6::thermal_model::estimate_for_loop(snap->zones, ua_groups, house, i);
     char ua[24], mass[24], tau[24], return_c[24];
     char ua_prior[24], ua_learned[24], ua_eff[24], conf[24];
     char c_slab_m2[24], c_slab[24], c_zone[24], r_tok[24], headroom[24];
@@ -2412,7 +2415,7 @@ void LV6Dashboard::handle_zones_(AsyncWebServerRequest *request) {
             "\"r_override_m2k_per_w\":%s,\"c_slab_per_m2\":%s,\"c_slab_kwh_per_k\":%s,"
             "\"c_zone_kwh_per_k\":%s,\"r_m2k_per_w\":%s,\"absorb_headroom_k\":%s,\"unset\":%s},"
             "\"ua_prior_w_per_k\":%s,\"ua_learned_w_per_k\":%s,\"ua_learned_confidence\":%s,"
-            "\"ua_learned_observed_days\":%s,\"ua_source\":\"%s\",\"ua_weight_override\":%.2f,"
+            "\"ua_learned_observed_days\":%s,\"ua_scope\":\"%s\",\"ua_source\":\"%s\",\"ua_weight_override\":%.2f,"
             "\"ua_effective_w_per_k\":%s,\"tau_prior_h\":%s,\"tau_learned_h\":%s,"
             "\"ua_w_per_k\":%s,\"thermal_mass_kwh_per_k\":%s,\"tau_h\":%s,"
             "\"return_c\":%s,\"loop_share_pct\":%s,\"heat_moving\":%s,\"absorb_state\":\"%s\","
@@ -2428,7 +2431,8 @@ void LV6Dashboard::handle_zones_(AsyncWebServerRequest *request) {
             lv6::slab_type_to_string(snap->zones[i].slab_type), thick_tok,
             lv6::covering_type_to_string(snap->zones[i].covering), r_ov_tok, c_slab_m2, c_slab,
             c_zone, r_tok, headroom, th.floor_unset ? "true" : "false", ua_prior, ua_learned, conf,
-            days_tok, th.ua_source, snap->zones[i].ua_weight_override, ua_eff,
+            days_tok, lv6::ua_scope_to_string(snap->zones[i].ua_scope), th.ua_source,
+            snap->zones[i].ua_weight_override, ua_eff,
             th.plausible && std::isfinite(th.tau_prior_h) ? tau : "null", tau_learned_tok,
             th.plausible ? ua : "null", th.plausible ? mass : "null",
             th.plausible && std::isfinite(th.tau_prior_h) ? tau : "null", return_c, share,
@@ -2499,8 +2503,17 @@ void LV6Dashboard::handle_zone_(AsyncWebServerRequest *request, uint8_t zone) {
     snprintf(probe, sizeof(probe), "null");
 
   char ua[24], mass[24], tau[24], share[24], rank[16];
-  const auto th = lv6::thermal_model::estimate(
-      z, this->config_store_ ? this->config_store_->get_house_physics() : lv6::HousePhysicsConfig{});
+  lv6::thermal_model::Estimate th;
+  if (this->config_store_) {
+    lv6::ZoneConfig all_zones[lv6::NUM_ZONES];
+    for (uint8_t k = 0; k < lv6::NUM_ZONES; k++)
+      all_zones[k] = snap->zones[k];
+    all_zones[i] = z;
+    th = lv6::thermal_model::estimate_for_loop(all_zones, this->config_store_->get_groups(),
+                                               this->config_store_->get_house_physics(), i);
+  } else {
+    th = lv6::thermal_model::estimate(z, lv6::HousePhysicsConfig{});
+  }
   format_float_token(ua, sizeof(ua), th.ua_w_per_k, 1);
   format_float_token(mass, sizeof(mass), th.thermal_mass_kwh_per_k, 2);
   format_float_token(tau, sizeof(tau), th.tau_h, 1);

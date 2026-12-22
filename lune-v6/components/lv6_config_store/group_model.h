@@ -2,6 +2,7 @@
 
 #include "lv6_types.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -59,6 +60,43 @@ inline int8_t find_group_index(const GroupsConfig &cfg, uint8_t loop) {
       return static_cast<int8_t>(i);
   }
   return -1;
+}
+
+/// Loops (bit mask) sharing `loop`'s sync group; just itself when ungrouped.
+inline uint8_t group_mask_of_loop(const GroupsConfig &cfg, uint8_t loop) {
+  const int8_t gi = find_group_index(cfg, loop);
+  if (gi < 0)
+    return static_cast<uint8_t>(1u << loop);
+  return group_loop_mask(cfg.groups[gi]);
+}
+
+/// Number of loops in `loop`'s sync group (1 when ungrouped).
+inline uint8_t group_member_count(const GroupsConfig &cfg, uint8_t loop) {
+  uint8_t m = group_mask_of_loop(cfg, loop), n = 0;
+  for (; m; m = static_cast<uint8_t>(m & (m - 1)))
+    n++;
+  return n < 1 ? 1 : n;
+}
+
+/// A group-scope learned UA belongs to the group it was learned for: when a loop's
+/// group changes (joined, left, resized, dissolved) clear the learned UA and scope.
+/// Loop-scope values stay (they describe the single loop). Returns loops cleared.
+inline uint8_t clear_group_ua_for_changed_loops(const GroupsConfig &old_cfg, const GroupsConfig &new_cfg,
+                                                ZoneConfig zones[NUM_ZONES]) {
+  uint8_t cleared = 0;
+  for (uint8_t i = 0; i < NUM_ZONES; i++) {
+    if (zones[i].ua_scope != UaScope::GROUP)
+      continue;
+    if (group_mask_of_loop(old_cfg, i) == group_mask_of_loop(new_cfg, i))
+      continue;
+    zones[i].ua_learned_w_per_k = NAN;
+    zones[i].ua_learned_confidence = NAN;
+    zones[i].ua_learned_observed_days = 0;
+    zones[i].ua_learned_ts_epoch_s = 0;
+    zones[i].ua_scope = UaScope::LOOP;
+    cleared++;
+  }
+  return cleared;
 }
 
 inline GroupRole role_for_loop(const GroupsConfig &cfg, uint8_t loop) {

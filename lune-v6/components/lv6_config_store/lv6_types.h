@@ -199,6 +199,20 @@ enum class ProbeRole : uint8_t {
 // Configuration Structs
 // =============================================================================
 
+/// What a stored learned UA covers (Touch <-> V6 contract, ua_scope).
+enum class UaScope : uint8_t {
+  LOOP = 0,   ///< the value is this loop's own UA (also: every value stored before v7)
+  GROUP = 1,  ///< the value is the TOTAL for the loop's sync group
+};
+
+inline const char *ua_scope_to_string(UaScope s) { return s == UaScope::GROUP ? "group" : "loop"; }
+inline bool ua_scope_from_string(const char *s, UaScope *out) {
+  if (s == nullptr) return false;
+  if (strcmp(s, "loop") == 0) { *out = UaScope::LOOP; return true; }
+  if (strcmp(s, "group") == 0) { *out = UaScope::GROUP; return true; }
+  return false;
+}
+
 struct ZoneConfig {
   bool enabled = true;
   float area_m2 = 0.0f;  ///< 0 = not set (zone_area.h)
@@ -249,6 +263,8 @@ struct ZoneConfig {
   // Back-compat only — Touch owns weather; V6 stores but does not use for control.
   float wind_exposure = 0.0f;
   float solar_gain = 0.0f;
+  // v7 (appended): scope of ua_learned_w_per_k. Zero = LOOP so old data reads as before.
+  UaScope ua_scope = UaScope::LOOP;
 };
 
 /// Unit/house thermal parameters (defaults; Touch may calibrate).
@@ -457,10 +473,20 @@ static constexpr size_t SENSOR_CONFIG_V2_SIZE =
 /// v5 drops Touch-owned weather/preload metadata and unused hydraulic
 /// commissioning identity fields (room mapping lives on Touch).
 /// v6 adds room-physics contract fields (walls, slab, covering, learned UA/τ).
-static constexpr uint32_t ZONE_CONFIG_VERSION = 6;
+/// v7 appends ua_scope (loop|group); v6 blobs migrate with every learned UA = loop.
+static constexpr uint32_t ZONE_CONFIG_VERSION = 7;
+static constexpr uint32_t ZONE_CONFIG_VERSION_V6 = 6;
 static constexpr uint32_t ZONE_CONFIG_VERSION_V5 = 5;
 /// Byte length of one v5 ZoneConfig (fields before the room-physics append).
 static constexpr size_t ZONE_CONFIG_V5_SIZE = offsetof(ZoneConfig, exterior_walls);
+
+/// Byte length of one v6 ZoneConfig (fields before the ua_scope append).
+static constexpr size_t ZONE_CONFIG_V6_SIZE = offsetof(ZoneConfig, ua_scope);
+
+inline constexpr bool zone_config_blob_is_v6(uint32_t version, size_t bytes) {
+  return version == ZONE_CONFIG_VERSION_V6 &&
+         bytes == sizeof(uint32_t) + ZONE_CONFIG_V6_SIZE * NUM_ZONES;
+}
 
 inline constexpr bool zone_config_blob_is_current(uint32_t version, size_t bytes) {
   return version == ZONE_CONFIG_VERSION &&
