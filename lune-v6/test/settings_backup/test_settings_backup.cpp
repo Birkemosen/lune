@@ -150,6 +150,71 @@ void fill_learned(lv6::MotorTelemetry learned[lv6::NUM_ZONES]) {
 
 }  // namespace
 
+
+// Strict RFC 8259 validator: the import parser is lenient, so a missing comma in the
+// export went unnoticed until a real JSON parser read it.
+namespace strict_json {
+struct P {
+  const char *s;
+  void ws() { while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++; }
+  bool lit(const char *w) { size_t n = std::strlen(w); if (std::strncmp(s, w, n)) return false; s += n; return true; }
+  bool str() {
+    if (*s != '"') return false;
+    s++;
+    while (*s && *s != '"') {
+      if (static_cast<unsigned char>(*s) < 0x20) return false;
+      if (*s == '\\') { s++; if (!*s) return false; }
+      s++;
+    }
+    if (*s != '"') return false;
+    s++;
+    return true;
+  }
+  bool num() {
+    const char *b = s;
+    if (*s == '-') s++;
+    if (*s == '0') s++;
+    else if (*s >= '1' && *s <= '9') while (*s >= '0' && *s <= '9') s++;
+    else return false;
+    if (*s == '.') { s++; if (!(*s >= '0' && *s <= '9')) return false; while (*s >= '0' && *s <= '9') s++; }
+    if (*s == 'e' || *s == 'E') { s++; if (*s == '+' || *s == '-') s++; if (!(*s >= '0' && *s <= '9')) return false; while (*s >= '0' && *s <= '9') s++; }
+    return s != b;
+  }
+  bool val() {
+    ws();
+    bool ok = false;
+    if (*s == '{') {
+      s++; ws();
+      if (*s == '}') { s++; return true; }
+      for (;;) {
+        ws(); if (!str()) return false; ws();
+        if (*s != ':') return false; s++;
+        if (!val()) return false; ws();
+        if (*s == ',') { s++; continue; }
+        if (*s == '}') { s++; return true; }
+        return false;
+      }
+    } else if (*s == '[') {
+      s++; ws();
+      if (*s == ']') { s++; return true; }
+      for (;;) {
+        if (!val()) return false; ws();
+        if (*s == ',') { s++; continue; }
+        if (*s == ']') { s++; return true; }
+        return false;
+      }
+    } else if (*s == '"') ok = str();
+    else if (*s == 't') ok = lit("true");
+    else if (*s == 'f') ok = lit("false");
+    else if (*s == 'n') ok = lit("null");
+    else ok = num();
+    return ok;
+  }
+  bool document() { if (!val()) return false; ws(); return *s == '\0'; }
+};
+inline bool valid(const char *text) { P p{text}; return p.document(); }
+}  // namespace strict_json
+
 int main() {
   const lv6::DeviceConfig source = make_known_config();
 
@@ -170,6 +235,9 @@ int main() {
   expect(doc.find("\"_type\":\"lune-v6-settings\"") != std::string::npos,
          "export carries the envelope type");
   expect(doc.find("\"_version\":1") != std::string::npos, "export carries the schema version");
+  expect(strict_json::valid(buffer), "export is valid JSON (strict parse of the whole document)");
+  expect(strict_json::valid("{\"a\":1,\"b\":[true,null,\"x\"]}") && !strict_json::valid("{\"a\":1\"b\":2}"),
+         "strict validator accepts valid and rejects a missing comma");
   expect(doc.find("\"zone\":7") != std::string::npos, "export carries config_versions from lv6_types");
   expect(doc.find("\"installation_id\":\"house-1\"") != std::string::npos,
          "authority identity is exported as metadata");
