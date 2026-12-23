@@ -827,6 +827,93 @@ struct MotorTelemetry {
   FaultCode last_fault_code = FaultCode::NONE;
 };
 
+/// Which of a move's limits ended it in a fault.
+enum class FaultBreach : uint8_t {
+  NONE = 0,    ///< no limit: a detector's verdict (BLOCKED, OPEN_CIRCUIT, ...)
+  TIME = 1,    ///< the move ceiling in milliseconds
+  COUNTS = 2,  ///< the move ceiling in commutation counts
+  BOTH = 3,
+  WINDOW = 4,  ///< the drive loop's endstop window ran out without an endpoint
+};
+
+/// What a motor's last fault looked like, kept beyond the log ring and over a
+/// restart (1. sal z5 2026-12-23: MECHANICAL_OVERRUN at ~2110 counts, the log
+/// line with the ceiling long gone by the time anyone looked). Its own NVS key
+/// per motor (`motev0`..`motev5`, u32 version + this struct): MotorTelemetry is
+/// size-validated, so growing it would discard every learned stroke.
+struct MotorFaultEvidence {
+  FaultCode code = FaultCode::NONE;
+  uint8_t direction_open = 0;
+  uint8_t ceiling_source = 0;      ///< CeilingSource (safety_limits.h)
+  FaultBreach breach = FaultBreach::NONE;
+  uint8_t ceiling_lifted = 0;      ///< a breakaway lift raised the ceiling during the move
+  uint8_t drive_to_endstop = 0;
+  uint8_t calibrating = 0;
+  uint8_t position_confident = 0;  ///< the start position was trusted (travel-scaled ceiling)
+  uint32_t run_ms = 0;
+  uint32_t ceiling_ms = 0;
+  uint32_t counts = 0;
+  uint32_t ceiling_counts = 0;
+  uint32_t contact_count = 0;      ///< pin contact; 0 = not seen
+  uint32_t breakover_count = 0;    ///< where the breakaway bump had fallen off; 0 = none
+  uint32_t seal_count = 0;         ///< seat rise over the plateau; 0 = none
+  float start_pos_pct = 0.0f;      ///< position held when the move started
+  float last_ma = 0.0f;            ///< filtered current at the fault
+  float plateau_ma = 0.0f;         ///< pressing plateau (seat-rise reference); 0 = not armed
+  float peak_ma = 0.0f;            ///< highest filtered current of the move
+  uint32_t epoch_s = 0;            ///< wall clock at the fault; 0 = clock not set
+};
+
+static constexpr uint32_t MOTOR_FAULT_EVIDENCE_VERSION = 1;
+static constexpr size_t MOTOR_FAULT_EVIDENCE_BLOB_SIZE = sizeof(uint32_t) + sizeof(MotorFaultEvidence);
+
+inline void pack_fault_evidence(const MotorFaultEvidence &ev, uint8_t (&blob)[MOTOR_FAULT_EVIDENCE_BLOB_SIZE]) {
+  const uint32_t version = MOTOR_FAULT_EVIDENCE_VERSION;
+  std::memcpy(blob, &version, sizeof(version));
+  std::memcpy(blob + sizeof(version), &ev, sizeof(ev));
+}
+
+/// False (and `out` untouched) for a blob of another size or version. A later
+/// version that appends fields reads this one by its length and migrates it.
+inline bool unpack_fault_evidence(const uint8_t *blob, size_t len, MotorFaultEvidence &out) {
+  if (blob == nullptr || len != MOTOR_FAULT_EVIDENCE_BLOB_SIZE)
+    return false;
+  uint32_t version = 0;
+  std::memcpy(&version, blob, sizeof(version));
+  if (version != MOTOR_FAULT_EVIDENCE_VERSION)
+    return false;
+  MotorFaultEvidence ev{};
+  std::memcpy(&ev, blob + sizeof(version), sizeof(ev));
+  if (static_cast<uint8_t>(ev.code) > static_cast<uint8_t>(FaultCode::MECHANICAL_OVERRUN) ||
+      static_cast<uint8_t>(ev.breach) > static_cast<uint8_t>(FaultBreach::WINDOW))
+    return false;
+  out = ev;
+  return true;
+}
+
+inline const char *fault_breach_to_string(FaultBreach b) {
+  switch (b) {
+    case FaultBreach::TIME: return "time";
+    case FaultBreach::COUNTS: return "counts";
+    case FaultBreach::BOTH: return "both";
+    case FaultBreach::WINDOW: return "window";
+    case FaultBreach::NONE:
+    default: return "none";
+  }
+}
+
+/// Names for safety_limits.h CeilingSource, by value.
+inline const char *ceiling_source_name(uint8_t source) {
+  switch (source) {
+    case 0: return "learned";
+    case 1: return "bootstrap";
+    case 2: return "user_max";
+    case 3: return "timed";
+    case 4: return "floor";
+    default: return "unknown";
+  }
+}
+
 struct ZoneSnapshot {
   float temperature_c = NAN;
   float setpoint_c = 21.0f;

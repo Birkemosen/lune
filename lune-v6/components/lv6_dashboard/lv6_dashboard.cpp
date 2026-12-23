@@ -2560,7 +2560,7 @@ void LV6Dashboard::handle_zone_(AsyncWebServerRequest *request, uint8_t zone) {
           "\"min_offset_c\":%.2f,\"max_offset_c\":%.2f},"
           "\"motor\":{\"fault\":\"%s\",\"open_ripples\":%s,\"close_ripples\":%s,"
           "\"open_factor\":%s,\"close_factor\":%s,\"working_ripples\":%s,"
-          "\"pin_free_ripples\":%s,\"stroke_model\":\"%s\"}}}",
+          "\"pin_free_ripples\":%s,\"stroke_model\":\"%s\"",
           z.enabled ? "true" : "false", snap->zone_state[i],
           std::isfinite(snap->zone_temp_c[i]) ? "true" : "false",
           temp, setpoint, valve, preload, temp_source_to_dashboard_str(snap->zone_temp_source[i]),
@@ -2573,7 +2573,48 @@ void LV6Dashboard::handle_zone_(AsyncWebServerRequest *request, uint8_t zone) {
           z.abs_min_c, z.abs_max_c, z.min_offset_c, z.max_offset_c,
           snap->motor_fault[i], open_ripple, close_ripple, open_factor, close_factor,
           working_ripple, pin_free, stroke_model);
+  // Blocked and the last fault's evidence, read live: a zone stays blocked after
+  // the move that faulted it, and the evidence outlives the log ring and a restart.
+  if (this->valve_controller_) {
+    const auto t = this->valve_controller_->get_telemetry(i);
+    appendf(buf, JSON_BUF_SIZE, off, ",\"blocked\":%s,\"last_fault\":", t.blocked ? "true" : "false");
+    append_fault_evidence_json_(buf, JSON_BUF_SIZE, off, this->valve_controller_->get_fault_evidence(i));
+  }
+  appendf(buf, JSON_BUF_SIZE, off, "}}}");
   send_text_(request, 200, "application/json", buf, true, "no-cache");
+}
+
+void LV6Dashboard::append_fault_evidence_json_(char *buf, size_t cap, size_t &off,
+                                               const lv6::MotorFaultEvidence &ev) {
+  if (ev.code == lv6::FaultCode::NONE) {
+    appendf(buf, cap, off, "null");
+    return;
+  }
+  char last[16], plateau[16], peak[16], start[16];
+  format_float_token(last, sizeof(last), ev.last_ma, 1);
+  format_float_token(plateau, sizeof(plateau), ev.plateau_ma, 1);
+  format_float_token(peak, sizeof(peak), ev.peak_ma, 1);
+  format_float_token(start, sizeof(start), ev.start_pos_pct, 1);
+  char at[16];
+  if (ev.epoch_s > 0)
+    snprintf(at, sizeof(at), "%lu", static_cast<unsigned long>(ev.epoch_s));
+  else
+    snprintf(at, sizeof(at), "null");
+  appendf(buf, cap, off,
+          "{\"code\":\"%s\",\"at_epoch_s\":%s,\"direction\":\"%s\",\"drive_to_endstop\":%s,"
+          "\"calibrating\":%s,\"start_pos_pct\":%s,\"position_confident\":%s,"
+          "\"run_ms\":%lu,\"ceiling_ms\":%lu,\"counts\":%lu,\"ceiling_counts\":%lu,"
+          "\"ceiling_source\":\"%s\",\"breach\":\"%s\",\"ceiling_lifted\":%s,"
+          "\"contact_count\":%lu,\"breakover_count\":%lu,\"seal_count\":%lu,"
+          "\"last_ma\":%s,\"plateau_ma\":%s,\"peak_ma\":%s}",
+          lv6::fault_code_to_string(ev.code), at, ev.direction_open ? "open" : "close",
+          ev.drive_to_endstop ? "true" : "false", ev.calibrating ? "true" : "false", start,
+          ev.position_confident ? "true" : "false", static_cast<unsigned long>(ev.run_ms),
+          static_cast<unsigned long>(ev.ceiling_ms), static_cast<unsigned long>(ev.counts),
+          static_cast<unsigned long>(ev.ceiling_counts), lv6::ceiling_source_name(ev.ceiling_source),
+          lv6::fault_breach_to_string(ev.breach), ev.ceiling_lifted ? "true" : "false",
+          static_cast<unsigned long>(ev.contact_count), static_cast<unsigned long>(ev.breakover_count),
+          static_cast<unsigned long>(ev.seal_count), last, plateau, peak);
 }
 
 void LV6Dashboard::handle_settings_(AsyncWebServerRequest *request) {
@@ -2763,6 +2804,30 @@ void LV6Dashboard::handle_diagnostics_(AsyncWebServerRequest *request) {
             freshness, evidence, alarm.action);
   }
   appendf(extras_json, sizeof(extras_json), extras_off, "]");
+  // Motors with a recorded last fault, in short (the whole record is in
+  // GET /api/v1/zones/{n} -> motor.last_fault). Built apart and appended whole,
+  // so a full extras buffer drops the list rather than breaking the JSON.
+  if (this->valve_controller_) {
+    static char fault_json[1024];
+    size_t fo = 0;
+    bool first = true;
+    appendf(fault_json, sizeof(fault_json), fo, ",\"motor_fault_evidence\":[");
+    for (uint8_t z = 0; z < lv6::NUM_ZONES; z++) {
+      const lv6::MotorFaultEvidence ev = this->valve_controller_->get_fault_evidence(z);
+      if (ev.code == lv6::FaultCode::NONE)
+        continue;
+      appendf(fault_json, sizeof(fault_json), fo,
+              "%s{\"zone\":%u,\"code\":\"%s\",\"breach\":\"%s\",\"run_ms\":%lu,\"ceiling_ms\":%lu,"
+              "\"counts\":%lu,\"ceiling_counts\":%lu,\"ceiling_lifted\":%s}",
+              first ? "" : ",", static_cast<unsigned>(z + 1), lv6::fault_code_to_string(ev.code),
+              lv6::fault_breach_to_string(ev.breach), static_cast<unsigned long>(ev.run_ms),
+              static_cast<unsigned long>(ev.ceiling_ms), static_cast<unsigned long>(ev.counts),
+              static_cast<unsigned long>(ev.ceiling_counts), ev.ceiling_lifted ? "true" : "false");
+      first = false;
+    }
+    if (appendf(fault_json, sizeof(fault_json), fo, "]"))
+      appendf(extras_json, sizeof(extras_json), extras_off, "%s", fault_json);
+  }
 
   // Probe temperature plausibility under heating.
   {

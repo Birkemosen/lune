@@ -2,6 +2,7 @@
 // working-range learning sequence (home -> bounded open -> close, repeated).
 
 #include "stroke_learning.h"
+#include "safety_limits.h"
 
 #include <cassert>
 #include <cmath>
@@ -418,6 +419,112 @@ void test_an_implausibly_short_range_fails() {
   assert(l.failure() == LearnFailure::SPAN_IMPLAUSIBLE);
 }
 
+
+// 1. sal z5 2026-12-23 13:41: re-home close from a trusted 72.2 % (learned
+// stroke 1872), ended in MECHANICAL_OVERRUN at ~2112 counts / ~26.3 s with no
+// seat rise at all. Replayed from Home Assistant (motor_current and the live
+// count at ~2 Hz, interpolated to the 10 ms tick and filtered like the FSM).
+// What it shows: the breakaway bump falls off long before the fault, so the
+// lift raises the ceiling to the plunger budget; what still sat at ~26.4 s was
+// the drive loop's window, taken from the ceiling before the move began.
+// What 2 Hz cannot show: dips shorter than ~0.5 s, the exact fault tick, and
+// which of the two limits (count ceiling unlifted, or the stale window lifted)
+// the firmware logged; both land on the same count.
+void test_z5_overrun_replay_lifts_the_ceiling_but_not_the_window() {
+  const auto rows = load("ha-z5-close-overrun-2026-12-23.csv");
+  assert(rows.size() > 50);
+
+  MoveCeilingInputs in{};
+  in.direction_is_open = false;
+  in.drive_to_endstop = true;
+  in.position_confident = true;
+  in.learned_stroke_ms = 23353;  // 30024 ms = full-stroke ceiling in the device log
+  in.learned_stroke_counts = 1872;
+  in.remaining_fraction = (72.2f + 15.0f) / 100.0f;  // + SEAT_APPROACH_MARGIN_PCT
+  in.bootstrap_ms = 38000;
+  in.bootstrap_counts = 2600;
+  in.overrun_budget_ms = 2000;
+  in.overrun_budget_counts = 150;
+  in.stroke_uncertainty_pct = 20;
+  in.runtime_floor_ms = 2000;
+  in.user_max_runtime_ms = 40000;
+  const MoveCeiling before = compute_move_ceiling(in);
+  assert(before.limit_counts >= 2105 && before.limit_counts <= 2112 && "the count the fault came at");
+  assert(before.limit_ms >= 26300 && before.limit_ms <= 26600);
+
+  MoveCeilingInputs lifted_in = in;  // build_ceiling_inputs_ under breakover_lift_
+  lifted_in.learned_stroke_ms = 0;
+  lifted_in.learned_stroke_counts = 0;
+  lifted_in.bootstrap_counts = 3000;  // LEARN_CLOSE_CEILING_MAX_COUNTS
+  MoveCeiling lifted = compute_move_ceiling(lifted_in);
+  lifted.limit_counts = std::max(lifted.limit_counts, before.limit_counts);
+  lifted.limit_ms = std::max(lifted.limit_ms, before.limit_ms);
+
+  PinOnsetDetector onset{};
+  onset.reset();
+  SeatRiseDetector rise{};
+  rise.reset();
+  const uint32_t profile_ms = 38000;  // effective_runtime_limit_s_ (HmIP)
+  float filt = 0.0f, baseline = 0.0f;
+  bool contact = false, lift = false;
+  uint32_t contact_count = 0, lift_count = 0, lift_ms = 0, end_count = 0;
+  MoveCeiling live = before;
+  size_t i = 0;
+  const uint32_t end_ms = rows.back().t_ms;
+  for (uint32_t now = rows.front().t_ms; now <= end_ms; now += 10) {
+    while (i + 1 < rows.size() && rows[i + 1].t_ms <= now)
+      i++;
+    const Row &a = rows[i];
+    const Row &b = rows[i + 1 < rows.size() ? i + 1 : i];
+    const float f = b.t_ms > a.t_ms ? float(now - a.t_ms) / float(b.t_ms - a.t_ms) : 0.0f;
+    const float raw = a.current_ma + (b.current_ma - a.current_ma) * f;
+    const uint32_t count = static_cast<uint32_t>(a.count + (b.count - a.count) * f);
+    filt = filt == 0.0f ? raw : filt * 0.95f + raw * 0.05f;  // CURRENT_FILTER_ALPHA
+    if (!contact && now >= 400 && (baseline == 0.0f || filt < baseline - 0.5f))
+      baseline = filt;
+    onset.observe(now, count, filt, baseline);
+    if (!contact && onset.detected()) {
+      contact = true;
+      contact_count = onset.onset_count();
+    }
+    if (contact) {
+      rise.observe(now, count, filt, contact_count, baseline);
+      if (rise.broke_over() && !lift) {
+        lift = true;
+        lift_count = count;
+        lift_ms = now;
+        live = lifted;
+      }
+    }
+    end_count = count;
+    // The process_tick_ ceiling never fires on this drive once lifted...
+    if (lift)
+      assert(count < live.limit_counts && now < live.limit_ms);
+  }
+  // The onset is the last count still within 0.5 mA of the free-travel level;
+  // at 2 Hz the samples from ~240 on already sit 0.6-0.8 mA above it, so it
+  // reads early against the visible ramp start at ~385.
+  assert(contact && contact_count > 200 && contact_count < 480 && "pin met after free travel");
+  assert(lift && rise.broke_over() && "the bump at ~960 fell off: the ceiling is lifted");
+  assert(lift_count > 960 && lift_count < 1150 && lift_ms < 13000);
+  assert(!rise.tripped() && "no seat rise anywhere in the trace");
+  assert(lifted.limit_counts == 3000 && lifted.limit_ms == 38000);
+  // ...but the window copied before the move (min(profile, ceiling at start))
+  // ends it where the recorded fault is (fixture t0 is good to ~0.3 s), while
+  // the window that follows the live ceiling would have let it run on.
+  const uint32_t stale_window = drive_window_ms(profile_ms, before.limit_ms);
+  const uint32_t live_window = drive_window_ms(profile_ms, live.limit_ms);
+  assert(stale_window <= end_ms + 500 && stale_window + 500 >= end_ms);
+  assert(live_window == 38000 && live_window > end_ms + 10000);
+  assert(end_count >= before.limit_counts && end_count < lifted.limit_counts);
+  std::printf("z5 replay: contact %u, breakaway lift at %u counts (%u ms), recorded end %u counts / %u ms; "
+              "ceiling before %u counts / %u ms, lifted %u / %u\n",
+              static_cast<unsigned>(contact_count), static_cast<unsigned>(lift_count),
+              static_cast<unsigned>(lift_ms), static_cast<unsigned>(end_count), static_cast<unsigned>(end_ms),
+              static_cast<unsigned>(before.limit_counts), static_cast<unsigned>(before.limit_ms),
+              static_cast<unsigned>(lifted.limit_counts), static_cast<unsigned>(lifted.limit_ms));
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -431,6 +538,7 @@ int main(int argc, char **argv) {
   test_seat_rise_ignores_a_dip_in_the_pin_ramp();
   test_seat_rise_arms_by_distance_without_a_bump();
   test_seat_rise_passes_a_set_pin_breakaway();
+  test_z5_overrun_replay_lifts_the_ceiling_but_not_the_window();
   test_seat_rise_scales_with_the_pin_load();
   test_happy_path_learns_the_median_range();
   test_starting_on_the_pin_grows_the_open_leg();

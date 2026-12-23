@@ -8,6 +8,7 @@
 // =============================================================================
 
 #include <cstring>
+#include <ctime>
 #include "lv6_valve_controller.h"
 #include "esphome/core/log.h"
 #include "esphome/core/hal.h"
@@ -268,6 +269,18 @@ void Lv6ValveController::setup() {
         // their struct defaults; once loaded they hold the learned per-direction means.
         mean_open_currents_[i] = saved.mean_open_current_ma;
         mean_close_currents_[i] = saved.mean_close_current_ma;
+        xSemaphoreGive(telemetry_mutex_);
+      }
+    }
+  }
+
+  // Evidence from each motor's last fault (own key; absent on first boot).
+  if (config_store_) {
+    for (uint8_t i = 0; i < NUM_ZONES; i++) {
+      MotorFaultEvidence ev{};
+      if (config_store_->load_motor_fault_evidence(i, ev)) {
+        xSemaphoreTake(telemetry_mutex_, portMAX_DELAY);
+        fault_evidence_[i] = ev;
         xSemaphoreGive(telemetry_mutex_);
       }
     }
@@ -1707,6 +1720,9 @@ void Lv6ValveController::execute_move_(uint8_t zone, float target_pct) {
   // The flags above change the ceiling (drive-to-endstop uses the full stroke,
   // a partial move only the remaining travel), so recompute it now.
   refresh_move_limit_(0);
+  // The profile's limit stays the outer bound; the move ceiling is read live in
+  // the loop below, since a breakaway lift raises it while the motor runs.
+  const uint32_t profile_timeout_ms = timeout_ms;
   timeout_ms = std::min(timeout_ms, move_limit_.limit_ms);
 
   // Ripple safety limit for opening: stop if we exceed learned open stroke × factor
@@ -1735,6 +1751,10 @@ void Lv6ValveController::execute_move_(uint8_t zone, float target_pct) {
     if (drive_to_endstop) {
       // In drive-to-endstop mode, the motor runs until endstop detection
       // in process_tick_() calls stop_motor_(), or safety timeout fires.
+      // The window follows the live ceiling: a copy taken at the start kept the
+      // ceiling a breakaway lift had raised, and faulted the close there anyway
+      // (1. sal z5 2026-12-23: 26.4 s / ~2110 counts from 72 %, the seat past it).
+      timeout_ms = drive_window_ms(profile_timeout_ms, move_limit_.limit_ms);
       if (motor_run_time_ms_ >= timeout_ms)
         break;
       // Ripple safety: stop if we've exceeded the learned stroke length × factor
@@ -1759,9 +1779,15 @@ void Lv6ValveController::execute_move_(uint8_t zone, float target_pct) {
   }
 
   if (motor_turning_) {
-    if (drive_to_endstop && !endpoint_confirmed_)
+    if (drive_to_endstop && !endpoint_confirmed_) {
+      ESP_LOGW(TAG, "Motor %d endstop window: run=%" PRIu32 "ms/%" PRIu32 "ms counts=%" PRIu32 "/%" PRIu32
+                    " lifted=%d", zone + 1, motor_run_time_ms_, timeout_ms,
+               live_ripple_count_.load(std::memory_order_relaxed), move_limit_.limit_counts,
+               breakover_lift_ ? 1 : 0);
+      pending_breach_ = FaultBreach::WINDOW;
       trigger_fault_(FaultCode::MECHANICAL_OVERRUN,
                      "drive-to-endstop window expired without qualified endpoint");
+    }
     else
       stop_motor_(true);
   }
@@ -1948,8 +1974,11 @@ bool Lv6ValveController::start_motor_(uint8_t zone, MotorDirection dir, bool ove
   seat_rise_.reset();
   seal_count_ = 0;
   breakover_lift_ = false;
+  breakover_count_ = 0;
+  pending_breach_ = FaultBreach::NONE;
   xSemaphoreTake(telemetry_mutex_, portMAX_DELAY);
   close_seating_learned_ = telemetry_[zone].contact_to_stop_close_ripples > 0;
+  move_start_pos_pct_ = telemetry_[zone].current_position_pct;
   xSemaphoreGive(telemetry_mutex_);
   current_fault_code_ = FaultCode::NONE;
   fsm_state_ = MotorFsmState::BOOST;
@@ -2196,6 +2225,7 @@ void Lv6ValveController::process_tick_() {
              live_counts, move_limit_.limit_counts,
              static_cast<int>(move_limit_.source),
              count_breach ? (ms_breach ? "both" : "counts") : "time");
+    pending_breach_ = count_breach ? (ms_breach ? FaultBreach::BOTH : FaultBreach::COUNTS) : FaultBreach::TIME;
     trigger_fault_(FaultCode::MECHANICAL_OVERRUN,
                    count_breach
                        ? "commutation ceiling (plunger travel limit)"
@@ -3218,6 +3248,7 @@ void Lv6ValveController::detect_endstop_() {
       if (seat_rise_.broke_over() && !breakover_lift_ &&
           (drive_to_endstop_active_ || calibrating_)) {
         breakover_lift_ = true;
+        breakover_count_ = std::max<uint32_t>(count, 1);
         const MoveCeiling before = move_limit_;
         refresh_move_limit_(0);
         // Only ever raises: a lift cannot shorten a move already under way.
@@ -3643,7 +3674,71 @@ void Lv6ValveController::detect_pin_engagement_() {
   }
 }
 
+void Lv6ValveController::record_fault_evidence_(FaultCode code) {
+  if (current_zone_ >= NUM_ZONES)
+    return;
+  MotorFaultEvidence ev{};
+  ev.code = code;
+  ev.direction_open = current_dir_ == MotorDirection::OPEN ? 1 : 0;
+  ev.ceiling_source = static_cast<uint8_t>(move_limit_.source);
+  ev.breach = pending_breach_;
+  ev.ceiling_lifted = breakover_lift_ ? 1 : 0;
+  ev.drive_to_endstop = drive_to_endstop_active_ ? 1 : 0;
+  ev.calibrating = calibrating_ ? 1 : 0;
+  ev.position_confident = position_confident_[current_zone_] ? 1 : 0;
+  ev.run_ms = motor_run_time_ms_;
+  ev.ceiling_ms = move_limit_.limit_ms;
+  ev.counts = live_ripple_count_.load(std::memory_order_relaxed);
+  ev.ceiling_counts = move_limit_.limit_counts;
+  ev.contact_count = stroke_.contact_seen() ? std::max<uint32_t>(stroke_.contact_count(), 1) : 0;
+  ev.breakover_count = breakover_count_;
+  ev.seal_count = seal_count_;
+  ev.start_pos_pct = move_start_pos_pct_;
+  ev.last_ma = current_filtered_ma_;
+  ev.plateau_ma = seat_rise_.armed() ? seat_rise_.plateau_ma() : 0.0f;
+  ev.peak_ma = current_peak_ma_;
+  const time_t now = ::time(nullptr);
+  ev.epoch_s = now > 1700000000 ? static_cast<uint32_t>(now) : 0;  // before 2023: clock not set
+  pending_breach_ = FaultBreach::NONE;
+  xSemaphoreTake(telemetry_mutex_, portMAX_DELAY);
+  fault_evidence_[current_zone_] = ev;
+  xSemaphoreGive(telemetry_mutex_);
+  ESP_LOGW(TAG, "Motor %d fault evidence: %s run=%" PRIu32 "/%" PRIu32 "ms counts=%" PRIu32 "/%" PRIu32
+                " src=%s breach=%s lifted=%d contact=%" PRIu32 " breakover=%" PRIu32 " seal=%" PRIu32
+                " start=%.1f%% %.1f mA (plateau %.1f, peak %.1f)",
+           current_zone_ + 1, fault_code_to_string(code), ev.run_ms, ev.ceiling_ms, ev.counts, ev.ceiling_counts,
+           ceiling_source_name(ev.ceiling_source), fault_breach_to_string(ev.breach), ev.ceiling_lifted,
+           ev.contact_count, ev.breakover_count, ev.seal_count, ev.start_pos_pct, ev.last_ma, ev.plateau_ma,
+           ev.peak_ma);
+  // The faults that block a zone are the ones someone has to come back to.
+  if (config_store_ && (code == FaultCode::BLOCKED || code == FaultCode::OPEN_CIRCUIT ||
+                        code == FaultCode::MECHANICAL_OVERRUN || code == FaultCode::UNKNOWN_FAULT))
+    config_store_->save_motor_fault_evidence(current_zone_, ev);
+}
+
+MotorFaultEvidence Lv6ValveController::get_fault_evidence(uint8_t zone) const {
+  if (zone >= NUM_ZONES)
+    return MotorFaultEvidence{};
+  xSemaphoreTake(telemetry_mutex_, portMAX_DELAY);
+  const MotorFaultEvidence ev = fault_evidence_[zone];
+  xSemaphoreGive(telemetry_mutex_);
+  return ev;
+}
+
+bool Lv6ValveController::any_zone_faulted() const {
+  if (current_fault_code_.load(std::memory_order_acquire) != FaultCode::NONE)
+    return true;
+  bool any = false;
+  xSemaphoreTake(telemetry_mutex_, portMAX_DELAY);
+  for (uint8_t i = 0; i < NUM_ZONES && !any; i++)
+    any = telemetry_[i].blocked || telemetry_[i].last_fault_code != FaultCode::NONE;
+  xSemaphoreGive(telemetry_mutex_);
+  return any;
+}
+
 void Lv6ValveController::trigger_fault_(FaultCode code, const char *reason) {
+  // Before anything below changes the state the evidence describes.
+  record_fault_evidence_(code);
   // Any fault invalidates the stored position: the move did not end where it
   // was meant to, so travel scaling must fall back to a full stroke.
   if (current_zone_ < NUM_ZONES) {
