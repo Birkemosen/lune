@@ -3675,7 +3675,7 @@ void Lv6ValveController::detect_pin_engagement_() {
 }
 
 void Lv6ValveController::record_fault_evidence_(FaultCode code) {
-  if (current_zone_ >= NUM_ZONES)
+  if (current_zone_ >= NUM_ZONES || telemetry_mutex_ == nullptr)
     return;
   MotorFaultEvidence ev{};
   ev.code = code;
@@ -3717,7 +3717,9 @@ void Lv6ValveController::record_fault_evidence_(FaultCode code) {
 }
 
 MotorFaultEvidence Lv6ValveController::get_fault_evidence(uint8_t zone) const {
-  if (zone >= NUM_ZONES)
+  // Callable from other components before this one's setup() (or after it
+  // failed): no mutex yet means nothing recorded yet.
+  if (zone >= NUM_ZONES || telemetry_mutex_ == nullptr)
     return MotorFaultEvidence{};
   xSemaphoreTake(telemetry_mutex_, portMAX_DELAY);
   const MotorFaultEvidence ev = fault_evidence_[zone];
@@ -3728,6 +3730,11 @@ MotorFaultEvidence Lv6ValveController::get_fault_evidence(uint8_t zone) const {
 bool Lv6ValveController::any_zone_faulted() const {
   if (current_fault_code_.load(std::memory_order_acquire) != FaultCode::NONE)
     return true;
+  // The Motor Fault template sensor evaluates this in its own setup(), which
+  // runs before this component's (build 345 panicked on boot in xQueueSemaphoreTake,
+  // 1. sal 2026-12-24). Until the mutex exists no telemetry is loaded either.
+  if (telemetry_mutex_ == nullptr)
+    return false;
   bool any = false;
   xSemaphoreTake(telemetry_mutex_, portMAX_DELAY);
   for (uint8_t i = 0; i < NUM_ZONES && !any; i++)
