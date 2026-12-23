@@ -161,6 +161,20 @@ class SeatRiseDetector {
       armed_ = true;
       broke_over_ = broke_over;
       plateau_ma_ = current_ma;
+    } else if (!broke_over_) {
+      // Armed by distance with the bump still to come or not yet fallen off:
+      // a bump peaking 600-800 counts past contact can reach the distance mark
+      // before its fall has held for sustain_ms (1. sal z5 2026-12-23: contact
+      // ~200-385, peak at ~960, fall held at ~1020), and the breakaway was then
+      // never seen. The same fall from the peak since contact still marks it,
+      // for the ceiling lift only; the plateau reference above is unchanged.
+      peak_ma_ = std::max(peak_ma_, current_ma);
+      if (current_ma <= peak_ma_ - cfg_.breakover_drop_ma)
+        drop_ms_ += dt;
+      else
+        drop_ms_ = 0;
+      if (drop_ms_ >= cfg_.sustain_ms)
+        broke_over_ = true;
     }
     plateau_ma_ = std::min(plateau_ma_, current_ma);
     rise_ma_ = free_travel_ma > 0.0f && plateau_ma_ > free_travel_ma
@@ -177,7 +191,8 @@ class SeatRiseDetector {
   }
 
   bool armed() const { return armed_; }
-  /// Armed by a fall from the peak (a breakaway bump passed), not by distance.
+  /// A breakaway bump passed: armed by a fall from the peak, or such a fall
+  /// came after a distance arm (before the seat rise tripped).
   bool broke_over() const { return broke_over_; }
   bool tripped() const { return tripped_; }
   float plateau_ma() const { return plateau_ma_; }

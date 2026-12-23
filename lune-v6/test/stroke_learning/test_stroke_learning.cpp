@@ -525,6 +525,47 @@ void test_z5_overrun_replay_lifts_the_ceiling_but_not_the_window() {
               static_cast<unsigned>(lifted.limit_counts), static_cast<unsigned>(lifted.limit_ms));
 }
 
+
+// The same trace with pin contact where the 2 Hz data cannot rule it out
+// (160-220 counts: above 160 the popoff rung would have stopped the bump, so
+// the detector was not armed at its peak). The distance mark (contact + 800)
+// now comes before the bump's fall has held 500 ms; the fall afterwards still
+// marks the breakaway, so the ceiling is lifted instead of faulting at 2108.
+void test_z5_late_breakover_after_a_distance_arm() {
+  const auto rows = load("ha-z5-close-overrun-2026-12-23.csv");
+  for (uint32_t contact : {160u, 180u, 200u, 220u}) {
+    SeatRiseDetector det{};
+    det.reset();
+    float filt = 0.0f;
+    uint32_t armed_at = 0, broke_at = 0;
+    bool armed_before_break = false;
+    size_t i = 0;
+    for (uint32_t now = rows.front().t_ms; now <= rows.back().t_ms; now += 10) {
+      while (i + 1 < rows.size() && rows[i + 1].t_ms <= now)
+        i++;
+      const Row &a = rows[i];
+      const Row &b = rows[i + 1 < rows.size() ? i + 1 : i];
+      const float f = b.t_ms > a.t_ms ? float(now - a.t_ms) / float(b.t_ms - a.t_ms) : 0.0f;
+      const float raw = a.current_ma + (b.current_ma - a.current_ma) * f;
+      const uint32_t count = static_cast<uint32_t>(a.count + (b.count - a.count) * f);
+      filt = filt == 0.0f ? raw : filt * 0.95f + raw * 0.05f;
+      if (count < contact)
+        continue;
+      det.observe(now, count, filt, contact, 21.0f);
+      if (det.armed() && armed_at == 0) {
+        armed_at = count;
+        armed_before_break = !det.broke_over();
+      }
+      if (det.broke_over() && broke_at == 0)
+        broke_at = count;
+    }
+    assert(armed_before_break && armed_at >= contact + 800 && "armed by distance, bump not yet fallen off");
+    assert(det.broke_over() && broke_at >= armed_at && broke_at < 1200 && "the later fall is the breakaway");
+    assert(!det.tripped() && "no seat rise: the plateau logic is unchanged");
+    assert(det.plateau_ma() > 30.0f && det.plateau_ma() < 33.0f);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -539,6 +580,7 @@ int main(int argc, char **argv) {
   test_seat_rise_arms_by_distance_without_a_bump();
   test_seat_rise_passes_a_set_pin_breakaway();
   test_z5_overrun_replay_lifts_the_ceiling_but_not_the_window();
+  test_z5_late_breakover_after_a_distance_arm();
   test_seat_rise_scales_with_the_pin_load();
   test_happy_path_learns_the_median_range();
   test_starting_on_the_pin_grows_the_open_leg();
