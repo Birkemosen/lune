@@ -5,11 +5,13 @@
 //   make test-safety-limits
 
 #include "safety_limits.h"
+#include "../../components/lv6_config_store/lv6_types.h"
 
 #include <cassert>
 #include <initializer_list>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 using namespace lv6;
 
@@ -360,6 +362,59 @@ void test_rehome_to_the_seat_is_never_skipped() {
 
 }  // namespace
 
+
+// The drive loop's window follows the ceiling as it stands: a breakaway lift
+// raises it mid-move, and the profile limit stays the outer bound.
+void test_drive_window_follows_a_lifted_ceiling() {
+  assert(drive_window_ms(38000, 26436) == 26436);
+  assert(drive_window_ms(38000, 38000) == 38000 && "lifted: the window opens with it");
+  assert(drive_window_ms(38000, 60000) == 38000 && "never past the profile limit");
+  assert(drive_window_ms(5000, 26436) == 5000);
+}
+
+// The fault evidence's own NVS blob: a round trip, and a blob of another size
+// or version is ignored instead of misread.
+void test_fault_evidence_blob_round_trip_and_rejects_others() {
+  lv6::MotorFaultEvidence ev{};
+  ev.code = lv6::FaultCode::MECHANICAL_OVERRUN;
+  ev.breach = lv6::FaultBreach::WINDOW;
+  ev.ceiling_lifted = 1;
+  ev.run_ms = 26436;
+  ev.ceiling_ms = 38000;
+  ev.counts = 2110;
+  ev.ceiling_counts = 3000;
+  ev.contact_count = 241;
+  ev.breakover_count = 1020;
+  ev.start_pos_pct = 72.2f;
+  ev.last_ma = 32.1f;
+  ev.plateau_ma = 31.4f;
+  uint8_t blob[lv6::MOTOR_FAULT_EVIDENCE_BLOB_SIZE];
+  lv6::pack_fault_evidence(ev, blob);
+  lv6::MotorFaultEvidence back{};
+  assert(lv6::unpack_fault_evidence(blob, sizeof(blob), back));
+  assert(back.code == ev.code && back.breach == ev.breach && back.ceiling_lifted == 1);
+  assert(back.run_ms == 26436 && back.counts == 2110 && back.ceiling_counts == 3000);
+  assert(back.contact_count == 241 && back.breakover_count == 1020);
+  assert(std::fabs(back.start_pos_pct - 72.2f) < 1e-4f && std::fabs(back.plateau_ma - 31.4f) < 1e-4f);
+
+  lv6::MotorFaultEvidence untouched{};
+  untouched.counts = 7;
+  assert(!lv6::unpack_fault_evidence(blob, sizeof(blob) - 1, untouched) && "other size");
+  assert(!lv6::unpack_fault_evidence(nullptr, sizeof(blob), untouched));
+  uint8_t other[sizeof(blob)];
+  std::memcpy(other, blob, sizeof(blob));
+  other[0] = 2;  // a version this build does not know
+  assert(!lv6::unpack_fault_evidence(other, sizeof(other), untouched) && "other version");
+  std::memcpy(other, blob, sizeof(blob));
+  other[sizeof(uint32_t)] = 99;  // code byte out of range
+  assert(!lv6::unpack_fault_evidence(other, sizeof(other), untouched));
+  assert(untouched.counts == 7 && "a rejected blob leaves the output alone");
+
+  assert(std::strcmp(lv6::fault_breach_to_string(lv6::FaultBreach::COUNTS), "counts") == 0);
+  assert(std::strcmp(lv6::ceiling_source_name(static_cast<uint8_t>(CeilingSource::LEARNED)), "learned") == 0);
+  assert(std::strcmp(lv6::ceiling_source_name(static_cast<uint8_t>(CeilingSource::FLOOR)), "floor") == 0);
+}
+
 int main() {
   test_rehome_to_the_seat_is_never_skipped();
   test_close_ceiling_never_exceeds_destruction();
@@ -369,6 +424,8 @@ int main() {
   test_uncalibrated_bootstrap_and_refusal();
   test_directions_are_not_symmetric();
   test_floor_applies();
+  test_drive_window_follows_a_lifted_ceiling();
+  test_fault_evidence_blob_round_trip_and_rejects_others();
 
   test_trip_is_offset_immune();
   test_trip_is_clamped_and_cannot_be_disabled();

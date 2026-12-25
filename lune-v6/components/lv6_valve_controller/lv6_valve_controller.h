@@ -252,6 +252,11 @@ class Lv6ValveController : public esphome::Component {
   float get_position(uint8_t zone) const;
   MotorTelemetry get_telemetry(uint8_t zone) const;
   FaultCode get_last_fault() const { return current_fault_code_.load(std::memory_order_acquire); }
+  /// Any zone faulted or blocked. get_last_fault() is the move under way and is
+  /// cleared when the next motor starts, so it cannot say a zone is still blocked.
+  bool any_zone_faulted() const;
+  /// Evidence from the zone's last fault (code NONE = none recorded). Kept in NVS.
+  MotorFaultEvidence get_fault_evidence(uint8_t zone) const;
   bool is_motor_busy() const { return motor_turning_.load(std::memory_order_acquire); }
   bool is_calibrating() const { return calibrating_.load(std::memory_order_acquire); }
   /// Live learning progress for the zone currently calibrating (if any).
@@ -846,6 +851,15 @@ class Lv6ValveController : public esphome::Component {
   /// This close passed a breakaway bump; the move ceiling no longer trusts the
   /// learned stroke (build_ceiling_inputs_).
   bool breakover_lift_{false};
+  /// Count at which this close's breakaway lift fired; 0 = none.
+  uint32_t breakover_count_{0};
+  /// Position held when this move started (for the fault evidence).
+  float move_start_pos_pct_{0.0f};
+  /// Set by the limit that is about to fault the move; read by trigger_fault_().
+  FaultBreach pending_breach_{FaultBreach::NONE};
+  /// Last fault per zone (telemetry_mutex_); persisted for the faults that block a zone.
+  MotorFaultEvidence fault_evidence_[NUM_ZONES]{};
+  void record_fault_evidence_(FaultCode code);
   /// Zone has a learned pin-to-seat depth, so the endpoint window can place
   /// the seat and the rate-based close trip may be trusted past the pin.
   bool close_seating_learned_{false};

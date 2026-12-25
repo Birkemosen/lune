@@ -85,6 +85,9 @@ class Lv6ConfigStore : public esphome::Component {
   /// knows roughly where each motor stood relative to its endstop.
   void save_motor_positions(const float *pos, size_t count);
   bool load_motor_positions(float *pos, size_t count);
+  /// Evidence from a motor's last fault (MotorFaultEvidence), one key per motor.
+  void save_motor_fault_evidence(uint8_t motor, const MotorFaultEvidence &ev);
+  bool load_motor_fault_evidence(uint8_t motor, MotorFaultEvidence &ev);
 
   /// User preference: keep motor drivers armed across reboot. Missing key →
   /// returns false from load (caller keeps boot default).
@@ -112,6 +115,7 @@ class Lv6ConfigStore : public esphome::Component {
   static constexpr const char *KEY_CONFIG = "config";
   static constexpr const char *KEY_MOTOR_PFX = "mot";
   static constexpr const char *KEY_MOTOR_POS = "motpos";
+  static constexpr const char *KEY_MOTOR_EVIDENCE_PFX = "motev";  ///< motev0..5: u32 version + MotorFaultEvidence
   static constexpr const char *KEY_SENSORS = "sensors";  // BLE pairing, survives main-blob resets
   static constexpr const char *KEY_ZONES = "zones";      // Zone config, survives main-blob resets
   // Remaining global-settings sections, each mirrored to its own durable key so

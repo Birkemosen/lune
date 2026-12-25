@@ -570,6 +570,45 @@ bool Lv6ConfigStore::load_motor_positions(float *pos, size_t count) {
   return err == ESP_OK && size == count * sizeof(float);
 }
 
+void Lv6ConfigStore::save_motor_fault_evidence(uint8_t motor, const MotorFaultEvidence &ev) {
+  if (motor >= NUM_ZONES)
+    return;
+  nvs_handle_t handle;
+  if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK)
+    return;
+  char key[12];
+  snprintf(key, sizeof(key), "%s%d", KEY_MOTOR_EVIDENCE_PFX, motor);
+  uint8_t blob[MOTOR_FAULT_EVIDENCE_BLOB_SIZE];
+  pack_fault_evidence(ev, blob);
+  esp_err_t err = nvs_set_blob(handle, key, blob, sizeof(blob));
+  if (err == ESP_OK)
+    err = nvs_commit(handle);
+  nvs_close(handle);
+  if (err != ESP_OK)
+    ESP_LOGW(TAG, "Failed to persist motor %d fault evidence: %s", motor + 1, esp_err_to_name(err));
+}
+
+bool Lv6ConfigStore::load_motor_fault_evidence(uint8_t motor, MotorFaultEvidence &ev) {
+  if (motor >= NUM_ZONES)
+    return false;
+  nvs_handle_t handle;
+  if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK)
+    return false;
+  char key[12];
+  snprintf(key, sizeof(key), "%s%d", KEY_MOTOR_EVIDENCE_PFX, motor);
+  uint8_t blob[MOTOR_FAULT_EVIDENCE_BLOB_SIZE];
+  size_t len = 0;
+  bool ok = false;
+  // Another size is another version; unpack_fault_evidence() owns that decision.
+  if (nvs_get_blob(handle, key, nullptr, &len) == ESP_OK && len == sizeof(blob)) {
+    size_t read_size = sizeof(blob);
+    ok = nvs_get_blob(handle, key, blob, &read_size) == ESP_OK &&
+         unpack_fault_evidence(blob, read_size, ev);
+  }
+  nvs_close(handle);
+  return ok;
+}
+
 bool Lv6ConfigStore::load_motor_telemetry(uint8_t motor, MotorTelemetry &telemetry) {
   if (motor >= NUM_ZONES)
     return false;

@@ -171,6 +171,14 @@ constexpr MoveCeiling compute_move_ceiling(const MoveCeilingInputs &in) {
   return out;
 }
 
+/// The drive loop's window for a drive-to-endstop move: the profile's runtime
+/// limit, cut by the move ceiling AS IT STANDS NOW. The ceiling only ever rises
+/// during a move (a breakaway lift), so a window taken once at the start faults
+/// a close the lift had allowed to run on (1. sal z5 2026-12-23).
+constexpr uint32_t drive_window_ms(uint32_t profile_limit_ms, uint32_t live_ceiling_ms) {
+  return sl_min_u32(profile_limit_ms, live_ceiling_ms);
+}
+
 // ---------------------------------------------------------------------------
 // Absolute current-cap ladder (evaluated per DMA frame)
 // ---------------------------------------------------------------------------

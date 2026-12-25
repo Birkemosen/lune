@@ -309,6 +309,8 @@ class LV6Dashboard : public Component, public AsyncWebHandler {
   void handle_overview_(AsyncWebServerRequest *request);
   void handle_zones_(AsyncWebServerRequest *request);
   void handle_zone_(AsyncWebServerRequest *request, uint8_t zone);
+  /// motor.last_fault of /zones/{n}: a MotorFaultEvidence as JSON, or null.
+  void append_fault_evidence_json_(char *buf, size_t cap, size_t &off, const lv6::MotorFaultEvidence &ev);
   void handle_groups_(AsyncWebServerRequest *request);
   void handle_groups_write_(AsyncWebServerRequest *request, const char *body);
   void handle_group_remove_(AsyncWebServerRequest *request, const char *group_id, const char *body);
