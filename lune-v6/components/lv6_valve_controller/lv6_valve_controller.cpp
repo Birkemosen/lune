@@ -1685,6 +1685,9 @@ void Lv6ValveController::execute_move_(uint8_t zone, float target_pct) {
   // to the target), so soft-approach engages in the final stretch regardless of
   // where the move started.
   drive_to_endstop_active_ = drive_to_endstop;
+  close_from_released_pin_ = close_from_released_pin(working_range, drive_to_endstop,
+                                                     dir == MotorDirection::CLOSE,
+                                                     position_confident_[zone], current_pct);
   approach_stroke_ms_ = (travel_time_ms > 0.0f) ? static_cast<uint32_t>(travel_time_ms) : 0;
   approach_stroke_ripples_ = 0;
   if (ripple_enabled_) {
@@ -1815,6 +1818,8 @@ void Lv6ValveController::execute_move_(uint8_t zone, float target_pct) {
     xSemaphoreGive(telemetry_mutex_);
     execute_move_(zone, 0.0f);
     seat_retrying_ = false;
+    if (current_fault_code_ == FaultCode::NONE && endpoint_confirmed_)
+      mark_fault_recovered_(zone);
     return;
   }
 
@@ -1887,6 +1892,7 @@ bool Lv6ValveController::start_motor_(uint8_t zone, MotorDirection dir, bool ove
   move_aborted_ = false;
   seat_early_logged_ = false;
   seat_short_logged_ = false;
+  close_from_released_pin_ = false;  // execute_move_ sets it for its own close
 
   DRV8215 *driver = nullptr;
   if (!gpio_backend_enabled_) {
@@ -2404,9 +2410,11 @@ void Lv6ValveController::process_tick_() {
     // a close that meets the pin without free travel first (a re-home from a
     // partly open valve, the seat within reach) keeps the ordinary popoff -
     // stueetage z6 pressed its seat to 41.8 mA under the breakaway rung.
+    // A close from a trusted 100 % in a working-range zone has let go of the pin
+    // too, by the margin only (1. sal z5 2026-12-25: contact at 93 counts).
     if (rev33_backend_ != nullptr && current_dir_ == MotorDirection::CLOSE &&
-        stroke_.contact_seen() && !seat_rise_.armed() &&
-        stroke_.contact_count() >= StrokeLearningConfig{}.min_free_ripples)
+        pin_breakaway_rung(stroke_.contact_seen(), seat_rise_.armed(), stroke_.contact_count(),
+                           StrokeLearningConfig{}.min_free_ripples, close_from_released_pin_))
       bits |= 0x10;
     cap_ctx_.store(bits, std::memory_order_release);
   }
@@ -3716,6 +3724,23 @@ void Lv6ValveController::record_fault_evidence_(FaultCode code) {
     config_store_->save_motor_fault_evidence(current_zone_, ev);
 }
 
+void Lv6ValveController::mark_fault_recovered_(uint8_t zone) {
+  if (zone >= NUM_ZONES || telemetry_mutex_ == nullptr)
+    return;
+  const uint32_t seat_count = get_motion_count_();
+  xSemaphoreTake(telemetry_mutex_, portMAX_DELAY);
+  MotorFaultEvidence &ev = fault_evidence_[zone];
+  mark_fault_evidence_recovered(ev, seat_count);
+  const MotorFaultEvidence copy = ev;
+  xSemaphoreGive(telemetry_mutex_);
+  if (copy.code == FaultCode::NONE)
+    return;
+  ESP_LOGI(TAG, "Motor %d %s recovered: the retry seated after %" PRIu32 " counts", zone + 1,
+           fault_code_to_string(copy.code), seat_count);
+  if (config_store_)
+    config_store_->save_motor_fault_evidence(zone, copy);
+}
+
 MotorFaultEvidence Lv6ValveController::get_fault_evidence(uint8_t zone) const {
   // Callable from other components before this one's setup() (or after it
   // failed): no mutex yet means nothing recorded yet.
@@ -4286,8 +4311,10 @@ bool Lv6ValveController::home_to_seat_(uint8_t zone) {
              static_cast<unsigned>(LEARN_CLOSE_BACKOFF_MAX));
     calibration_backoff_open_(zone, open_ms);
     ms = calibration_pass_(zone, MotorDirection::CLOSE);
-    if (ms > 0 && endpoint_confirmed_)
+    if (ms > 0 && endpoint_confirmed_) {
+      mark_fault_recovered_(zone);
       return true;
+    }
     code = current_fault_code_;
     ran = motor_run_time_ms_;
     if (!close_needs_backoff(code))

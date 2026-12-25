@@ -600,8 +600,9 @@ bool Lv6ConfigStore::load_motor_fault_evidence(uint8_t motor, MotorFaultEvidence
   size_t len = 0;
   bool ok = false;
   // Another size is another version; unpack_fault_evidence() owns that decision.
-  if (nvs_get_blob(handle, key, nullptr, &len) == ESP_OK && len == sizeof(blob)) {
-    size_t read_size = sizeof(blob);
+  if (nvs_get_blob(handle, key, nullptr, &len) == ESP_OK &&
+      (len == sizeof(blob) || len == MOTOR_FAULT_EVIDENCE_V1_BLOB_SIZE)) {
+    size_t read_size = len;
     ok = nvs_get_blob(handle, key, blob, &read_size) == ESP_OK &&
          unpack_fault_evidence(blob, read_size, ev);
   }

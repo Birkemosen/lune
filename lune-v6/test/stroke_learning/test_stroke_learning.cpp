@@ -566,6 +566,106 @@ void test_z5_late_breakover_after_a_distance_arm() {
   }
 }
 
+// 1. sal z5 2026-12-25 00:12: re-home close from a trusted 100 % in the working
+// range (100 % = pin release + 50 counts). Pin contact came at 93 counts, under
+// min_free_ripples, so the breakaway rung was not offered and the 36 mA popoff
+// stopped the set pin's bump at 624 counts: BLOCKED (JAM). The back-off retry
+// had 833 counts of free travel, got the rung, and pushed through the same bump
+// (peak 37.8 mA) to the seat at 2193 counts. Replayed from Home Assistant (2 Hz,
+// interpolated to the 10 ms tick, one cap-ladder frame per tick).
+struct CapReplay {
+  bool popoff_trip{false};
+  uint32_t trip_count{0};
+  uint32_t contact_count{0};
+  bool contact{false};
+  float peak_ma{0.0f};
+};
+
+CapReplay replay_cap_ladder(const std::vector<Row> &rows, bool from_released_pin,
+                            uint32_t contact_override = 0) {
+  CapLadder cfg{};  // .14: seat 34, popoff 36, breakaway 46
+  CapCounters counters{};
+  PinOnsetDetector onset{};
+  onset.reset();
+  SeatRiseDetector rise{};
+  rise.reset();
+  CapReplay r{};
+  float filt = 0.0f, baseline = 0.0f;
+  size_t i = 0;
+  for (uint32_t now = rows.front().t_ms; now <= rows.back().t_ms; now += 10) {
+    while (i + 1 < rows.size() && rows[i + 1].t_ms <= now)
+      i++;
+    const Row &a = rows[i];
+    const Row &b = rows[i + 1 < rows.size() ? i + 1 : i];
+    const float f = b.t_ms > a.t_ms ? float(now - a.t_ms) / float(b.t_ms - a.t_ms) : 0.0f;
+    const float raw = a.current_ma + (b.current_ma - a.current_ma) * f;
+    const uint32_t count = static_cast<uint32_t>(a.count + (b.count - a.count) * f);
+    filt = filt == 0.0f ? raw : filt * 0.95f + raw * 0.05f;
+    if (!r.contact && now >= 400 && (baseline == 0.0f || filt < baseline - 0.5f))
+      baseline = filt;
+    if (!r.contact) {
+      onset.observe(now, count, filt, baseline);
+      if (contact_override > 0 ? count >= contact_override : onset.detected()) {
+        r.contact = true;
+        r.contact_count = contact_override > 0 ? contact_override : onset.onset_count();
+      }
+    }
+    if (r.contact)
+      rise.observe(now, count, filt, r.contact_count, baseline);
+    CapContext ctx{};
+    ctx.past_blanking = now >= 250;
+    ctx.pin_breakaway = pin_breakaway_rung(r.contact, rise.armed(), r.contact_count,
+                                           StrokeLearningConfig{}.min_free_ripples, from_released_pin);
+    FrameStats fs{};
+    fs.mean_ma = raw;
+    fs.peak_ma = raw;
+    fs.valid_samples = 64;
+    r.peak_ma = std::max(r.peak_ma, raw);
+    if (evaluate_cap_ladder(cfg, ctx, fs, counters) == FastTrip::CLOSE_POPOFF && !r.popoff_trip) {
+      r.popoff_trip = true;
+      r.trip_count = count;
+    }
+  }
+  return r;
+}
+
+void test_z5_set_pin_from_100_pct_gets_the_breakaway_rung() {
+  assert(close_from_released_pin(true, true, true, true, 100.0f));
+  assert(!close_from_released_pin(false, true, true, true, 100.0f) && "full-stroke zone: 100 % is the gear stop");
+  assert(!close_from_released_pin(true, true, true, false, 100.0f) && "a hint is not a released pin");
+  assert(!close_from_released_pin(true, true, true, true, 98.0f) && "partly open: on the pin");
+  assert(!close_from_released_pin(true, false, true, true, 100.0f));
+  assert(!close_from_released_pin(true, true, false, true, 100.0f));
+  // The rung itself: free travel or a released pin, and never past the bump.
+  assert(pin_breakaway_rung(true, false, 93, 100, true));
+  assert(!pin_breakaway_rung(true, false, 93, 100, false) && "z6: meeting the pin at once keeps popoff");
+  assert(pin_breakaway_rung(true, false, 120, 100, false));
+  assert(!pin_breakaway_rung(true, true, 93, 100, true) && "past the bump the seat keeps popoff");
+  assert(!pin_breakaway_rung(false, false, 0, 100, true));
+
+  const auto close = load("ha-z5-close-pin-set-2026-12-25.csv");
+  const auto retry = load("ha-z5-close-pin-set-retry-2026-12-25.csv");
+  assert(close.size() > 20 && retry.size() > 80);
+  // Contact as the firmware recorded it (evidence contact_count 93); at 2 Hz the
+  // onset replay cannot place it that closely.
+  const CapReplay before = replay_cap_ladder(close, false, 93);
+  assert(before.popoff_trip && before.trip_count > 560 && before.trip_count <= 624 &&
+         "the old gate: popoff stops the bump where the fault came");
+  const CapReplay after = replay_cap_ladder(close, true, 93);
+  assert(!after.popoff_trip && after.peak_ma < CapLadder{}.breakaway_ma &&
+         "from a released pin the bump is under the breakaway rung");
+  // The retry is the same bump with free travel first: its own onset is past
+  // min_free_ripples, so it had the rung without the new rule, and the seat at
+  // the end stays on popoff (no trip: it ends on the seat cap at ~34 mA).
+  const CapReplay pushed = replay_cap_ladder(retry, false);
+  assert(pushed.contact && pushed.contact_count >= StrokeLearningConfig{}.min_free_ripples);
+  assert(!pushed.popoff_trip && pushed.peak_ma > CapLadder{}.popoff_ma && pushed.peak_ma < CapLadder{}.breakaway_ma);
+  std::printf("z5 set pin: old gate popoff at %u counts (peak %.1f mA); released pin no trip (peak %.1f); "
+              "retry contact %u, peak %.1f mA, no trip\n",
+              static_cast<unsigned>(before.trip_count), before.peak_ma, after.peak_ma,
+              static_cast<unsigned>(pushed.contact_count), pushed.peak_ma);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -581,6 +681,7 @@ int main(int argc, char **argv) {
   test_seat_rise_passes_a_set_pin_breakaway();
   test_z5_overrun_replay_lifts_the_ceiling_but_not_the_window();
   test_z5_late_breakover_after_a_distance_arm();
+  test_z5_set_pin_from_100_pct_gets_the_breakaway_rung();
   test_seat_rise_scales_with_the_pin_load();
   test_happy_path_learns_the_median_range();
   test_starting_on_the_pin_grows_the_open_leg();

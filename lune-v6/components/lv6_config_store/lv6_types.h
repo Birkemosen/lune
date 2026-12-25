@@ -862,10 +862,26 @@ struct MotorFaultEvidence {
   float plateau_ma = 0.0f;         ///< pressing plateau (seat-rise reference); 0 = not armed
   float peak_ma = 0.0f;            ///< highest filtered current of the move
   uint32_t epoch_s = 0;            ///< wall clock at the fault; 0 = clock not set
+  // v2: a blocked close to the seat backs off and closes again; a clean retry
+  // clears the fault but the record stays, so say whether it was recovered
+  // (1. sal / stueetage 2026-12-24/25: five BLOCKED records, every one recovered).
+  uint8_t recovered = 0;           ///< the back-off retry confirmed the seat afterwards
+  uint32_t retry_seat_count = 0;   ///< counts of that retry's close to the seat; 0 = none
 };
 
-static constexpr uint32_t MOTOR_FAULT_EVIDENCE_VERSION = 1;
+static constexpr uint32_t MOTOR_FAULT_EVIDENCE_VERSION = 2;
 static constexpr size_t MOTOR_FAULT_EVIDENCE_BLOB_SIZE = sizeof(uint32_t) + sizeof(MotorFaultEvidence);
+/// Version 1 is the same struct without the v2 fields at its end.
+static constexpr size_t MOTOR_FAULT_EVIDENCE_V1_BLOB_SIZE =
+    sizeof(uint32_t) + offsetof(MotorFaultEvidence, recovered);
+
+/// The retry after a fault confirmed the seat: the record stays, marked recovered.
+inline void mark_fault_evidence_recovered(MotorFaultEvidence &ev, uint32_t retry_seat_count) {
+  if (ev.code == FaultCode::NONE)
+    return;
+  ev.recovered = 1;
+  ev.retry_seat_count = retry_seat_count;
+}
 
 inline void pack_fault_evidence(const MotorFaultEvidence &ev, uint8_t (&blob)[MOTOR_FAULT_EVIDENCE_BLOB_SIZE]) {
   const uint32_t version = MOTOR_FAULT_EVIDENCE_VERSION;
@@ -873,17 +889,23 @@ inline void pack_fault_evidence(const MotorFaultEvidence &ev, uint8_t (&blob)[MO
   std::memcpy(blob + sizeof(version), &ev, sizeof(ev));
 }
 
-/// False (and `out` untouched) for a blob of another size or version. A later
-/// version that appends fields reads this one by its length and migrates it.
+/// False (and `out` untouched) for a blob of another size or version. A
+/// version 1 blob is read by its length and migrates with recovered = 0.
 inline bool unpack_fault_evidence(const uint8_t *blob, size_t len, MotorFaultEvidence &out) {
-  if (blob == nullptr || len != MOTOR_FAULT_EVIDENCE_BLOB_SIZE)
+  if (blob == nullptr ||
+      (len != MOTOR_FAULT_EVIDENCE_BLOB_SIZE && len != MOTOR_FAULT_EVIDENCE_V1_BLOB_SIZE))
     return false;
   uint32_t version = 0;
   std::memcpy(&version, blob, sizeof(version));
-  if (version != MOTOR_FAULT_EVIDENCE_VERSION)
+  const bool v1 = version == 1 && len == MOTOR_FAULT_EVIDENCE_V1_BLOB_SIZE;
+  if (!v1 && !(version == MOTOR_FAULT_EVIDENCE_VERSION && len == MOTOR_FAULT_EVIDENCE_BLOB_SIZE))
     return false;
   MotorFaultEvidence ev{};
-  std::memcpy(&ev, blob + sizeof(version), sizeof(ev));
+  std::memcpy(&ev, blob + sizeof(version), len - sizeof(version));
+  if (v1) {
+    ev.recovered = 0;
+    ev.retry_seat_count = 0;
+  }
   if (static_cast<uint8_t>(ev.code) > static_cast<uint8_t>(FaultCode::MECHANICAL_OVERRUN) ||
       static_cast<uint8_t>(ev.breach) > static_cast<uint8_t>(FaultBreach::WINDOW))
     return false;

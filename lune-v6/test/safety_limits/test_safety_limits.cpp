@@ -403,12 +403,46 @@ void test_fault_evidence_blob_round_trip_and_rejects_others() {
   assert(!lv6::unpack_fault_evidence(nullptr, sizeof(blob), untouched));
   uint8_t other[sizeof(blob)];
   std::memcpy(other, blob, sizeof(blob));
-  other[0] = 2;  // a version this build does not know
+  other[0] = 3;  // a version this build does not know
   assert(!lv6::unpack_fault_evidence(other, sizeof(other), untouched) && "other version");
   std::memcpy(other, blob, sizeof(blob));
   other[sizeof(uint32_t)] = 99;  // code byte out of range
   assert(!lv6::unpack_fault_evidence(other, sizeof(other), untouched));
   assert(untouched.counts == 7 && "a rejected blob leaves the output alone");
+  std::memcpy(other, blob, sizeof(blob));
+  other[0] = 1;  // v1 tag on a v2-sized blob: neither layout
+  assert(!lv6::unpack_fault_evidence(other, sizeof(other), untouched));
+
+  // v2: recovered + retry_seat_count round-trip.
+  lv6::MotorFaultEvidence blocked{};
+  blocked.code = lv6::FaultCode::BLOCKED;
+  blocked.counts = 624;
+  lv6::mark_fault_evidence_recovered(blocked, 2193);
+  assert(blocked.recovered == 1 && blocked.retry_seat_count == 2193);
+  lv6::pack_fault_evidence(blocked, blob);
+  lv6::MotorFaultEvidence r2{};
+  assert(lv6::unpack_fault_evidence(blob, sizeof(blob), r2));
+  assert(r2.recovered == 1 && r2.retry_seat_count == 2193 && r2.counts == 624);
+  lv6::MotorFaultEvidence none{};
+  lv6::mark_fault_evidence_recovered(none, 100);
+  assert(none.recovered == 0 && none.retry_seat_count == 0 && "no record, nothing to mark");
+
+  // v1 blobs (build 346, the five BLOCKED records) migrate as not recovered.
+  static_assert(lv6::MOTOR_FAULT_EVIDENCE_V1_BLOB_SIZE < lv6::MOTOR_FAULT_EVIDENCE_BLOB_SIZE, "v2 appends");
+  static_assert(lv6::MOTOR_FAULT_EVIDENCE_V1_BLOB_SIZE == 60, "the v1 blob size of build 346 (origin/main 85b60be)");
+  uint8_t v1[lv6::MOTOR_FAULT_EVIDENCE_V1_BLOB_SIZE];
+  const uint32_t one = 1;
+  std::memcpy(v1, &one, sizeof(one));
+  std::memcpy(v1 + sizeof(one), &ev, sizeof(v1) - sizeof(one));
+  lv6::MotorFaultEvidence m{};
+  m.recovered = 1;
+  m.retry_seat_count = 5;
+  assert(lv6::unpack_fault_evidence(v1, sizeof(v1), m));
+  assert(m.code == ev.code && m.counts == 2110 && m.contact_count == 241 && m.epoch_s == ev.epoch_s);
+  assert(m.recovered == 0 && m.retry_seat_count == 0);
+  uint32_t two = 2;
+  std::memcpy(v1, &two, sizeof(two));
+  assert(!lv6::unpack_fault_evidence(v1, sizeof(v1), m) && "a v2 tag needs the v2 length");
 
   assert(std::strcmp(lv6::fault_breach_to_string(lv6::FaultBreach::COUNTS), "counts") == 0);
   assert(std::strcmp(lv6::ceiling_source_name(static_cast<uint8_t>(CeilingSource::LEARNED)), "learned") == 0);

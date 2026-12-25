@@ -851,6 +851,9 @@ class Lv6ValveController : public esphome::Component {
   /// This close passed a breakaway bump; the move ceiling no longer trusts the
   /// learned stroke (build_ceiling_inputs_).
   bool breakover_lift_{false};
+  /// This close started from a trusted 100 % in a working-range zone (pin released
+  /// by the margin only): offers the breakaway rung without min_free_ripples.
+  bool close_from_released_pin_{false};
   /// Count at which this close's breakaway lift fired; 0 = none.
   uint32_t breakover_count_{0};
   /// Position held when this move started (for the fault evidence).
@@ -860,6 +863,8 @@ class Lv6ValveController : public esphome::Component {
   /// Last fault per zone (telemetry_mutex_); persisted for the faults that block a zone.
   MotorFaultEvidence fault_evidence_[NUM_ZONES]{};
   void record_fault_evidence_(FaultCode code);
+  /// A seat retry after a fault confirmed the seat: mark the record recovered (and persist it).
+  void mark_fault_recovered_(uint8_t zone);
   /// Zone has a learned pin-to-seat depth, so the endpoint window can place
   /// the seat and the rate-based close trip may be trusted past the pin.
   bool close_seating_learned_{false};

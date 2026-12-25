@@ -232,6 +232,26 @@ struct CapContext {
   bool pin_breakaway{false};
 };
 
+/// A close that starts from a trusted 100 % in a working-range zone: 100 % there
+/// is pin release + margin (pin_engage_margin_ripples, 50), so the plunger has let
+/// go of the pin and it can set while the valve stands open, yet the close meets
+/// it after well under min_free_ripples of free travel (1. sal z5 2026-12-25 00:12:
+/// contact at 93 counts, the set pin read as a jam at 36 mA, 624 counts in).
+constexpr bool close_from_released_pin(bool working_range, bool drive_to_endstop, bool closing,
+                                       bool position_confident, float start_pct) {
+  return working_range && drive_to_endstop && closing && position_confident && start_pct >= 99.99f;
+}
+
+/// CapContext::pin_breakaway for a close: past pin contact and before the bump
+/// has passed (or the seat rise armed by distance). Only a pin the plunger had let
+/// go of can have set: proven by free travel before contact, or by a close from a
+/// released pin. A close that meets the pin at once from a partly open valve keeps
+/// popoff (stueetage z6 pressed its seat to 41.8 mA under the breakaway rung).
+constexpr bool pin_breakaway_rung(bool contact_seen, bool past_bump, uint32_t contact_count,
+                                  uint32_t min_free_ripples, bool from_released_pin) {
+  return contact_seen && !past_bump && (contact_count >= min_free_ripples || from_released_pin);
+}
+
 struct FrameStats {
   float mean_ma{0.0f};
   float peak_ma{0.0f};
