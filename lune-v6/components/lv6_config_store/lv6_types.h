@@ -827,6 +827,32 @@ struct MotorTelemetry {
   FaultCode last_fault_code = FaultCode::NONE;
 };
 
+/// The telemetry a boot runs with, from the blob it loaded: everything learned
+/// or counted comes back, so a new field is restored unless it is named here.
+/// A field-by-field copy left out stroke_model and the seating depth, and a
+/// working-range zone came back as a full stroke after every restart (1. sal z5
+/// 2026-12-25, build 346 -> 347: working_ripples 1849 -> 0); the next save then
+/// wrote that over the learned values in NVS. Kept from this boot instead:
+///  - present / presence_known: this boot's driver probe, which ran first.
+///  - blocked: decided by the caller from last_fault_code (an overrun stays
+///    blocked, other faults are retried).
+///  - current_position_pct: the position has its own, more recent key.
+///  - last_learn_ms: boot-relative; a previous boot's value underflows the
+///    relearn clock, so it restarts at `now_ms`.
+inline MotorTelemetry restore_persisted_telemetry(const MotorTelemetry &live,
+                                                  const MotorTelemetry &saved,
+                                                  uint32_t now_ms) {
+  MotorTelemetry t = saved;
+  t.present = live.present;
+  t.presence_known = live.presence_known;
+  t.blocked = live.blocked;
+  t.current_position_pct = live.current_position_pct;
+  t.last_learn_ms = now_ms;
+  if (t.stroke_model != StrokeModel::WORKING_RANGE)
+    t.stroke_model = StrokeModel::FULL_STROKE;  // an unknown byte reads as the legacy model
+  return t;
+}
+
 /// Which of a move's limits ended it in a fault.
 enum class FaultBreach : uint8_t {
   NONE = 0,    ///< no limit: a detector's verdict (BLOCKED, OPEN_CIRCUIT, ...)

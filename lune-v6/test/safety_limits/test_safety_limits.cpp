@@ -449,7 +449,97 @@ void test_fault_evidence_blob_round_trip_and_rejects_others() {
   assert(std::strcmp(lv6::ceiling_source_name(static_cast<uint8_t>(CeilingSource::FLOOR)), "floor") == 0);
 }
 
+// A restart restores every learned field of the telemetry blob. 1. sal z5
+// 2026-12-25: working range 1849 counts on build 346, full stroke with 0 after
+// the OTA to 347, because the boot copied fields one by one and stroke_model,
+// the seating depth, the count deadzone and the counters were not among them.
+void test_boot_restores_every_learned_telemetry_field() {
+  // A new field must be placed: restored (the default) or kept from this boot
+  // in restore_persisted_telemetry(). Then update this size and the checks.
+  static_assert(sizeof(lv6::MotorTelemetry) == 124, "MotorTelemetry changed: decide whether a restart restores it");
+
+  lv6::MotorTelemetry saved{};
+  saved.movement_count = 4101;
+  saved.open_count = 2050;
+  saved.close_count = 2051;
+  saved.last_open_endstop_ms = 22855;
+  saved.last_close_endstop_ms = 23432;
+  saved.learned_open_ms = 22855;
+  saved.learned_close_ms = 23432;
+  saved.learned_open_ripples = 1899;
+  saved.learned_close_ripples = 1899;
+  saved.deadzone_ms = -12;
+  saved.drift_percent = 1.5f;
+  saved.movements_since_learn = 37;
+  saved.last_learn_ms = 123456;  // a previous boot's clock
+  saved.calibration_retries = 2;
+  saved.blocked = true;
+  saved.present = false;
+  saved.presence_known = false;
+  saved.mean_current_ma = 27.5f;
+  saved.mean_open_current_ma = 26.5f;
+  saved.mean_close_current_ma = 28.5f;
+  saved.current_position_pct = 12.0f;
+  saved.pin_engage_close_ripples = 348;
+  saved.stroke_model = lv6::StrokeModel::WORKING_RANGE;
+  saved.pin_engage_open_ripples = 1551;
+  saved.contact_to_stop_close_ripples = 1849;
+  saved.deadzone_ripples = 31;
+  saved.learned_open_current_factor = 1.21f;
+  saved.learned_close_current_factor = 1.64f;
+  saved.learned_open_confidence = 3;
+  saved.learned_close_confidence = 4;
+  saved.last_open_candidate_factor = 1.25f;
+  saved.last_close_candidate_factor = 1.66f;
+  saved.last_open_peak_ma = 41.5f;
+  saved.last_close_peak_ma = 37.8f;
+  saved.last_learning_sample_valid = true;
+  saved.last_fault_code = lv6::FaultCode::BLOCKED;
+
+  // What this boot already knows when the blob loads.
+  lv6::MotorTelemetry live{};
+  live.present = true;
+  live.presence_known = true;
+  live.blocked = false;
+  live.current_position_pct = 0.0f;
+
+  const lv6::MotorTelemetry t = lv6::restore_persisted_telemetry(live, saved, 5000);
+
+  // The working-range model, the fields build 347 dropped.
+  assert(t.stroke_model == lv6::StrokeModel::WORKING_RANGE && "a working-range zone stays one");
+  assert(t.contact_to_stop_close_ripples == 1849 && "working_ripples / seating depth");
+  assert(t.pin_engage_open_ripples == 1551);
+  assert(t.deadzone_ripples == 31);
+  assert(t.open_count == 2050 && t.close_count == 2051);
+  assert(t.last_open_endstop_ms == 22855 && t.last_close_endstop_ms == 23432);
+  assert(std::fabs(t.drift_percent - 1.5f) < 1e-6f);
+  assert(t.calibration_retries == 2);
+  // Restored before as well.
+  assert(t.movement_count == 4101 && t.movements_since_learn == 37);
+  assert(t.learned_open_ms == 22855 && t.learned_close_ms == 23432 && t.deadzone_ms == -12);
+  assert(t.learned_open_ripples == 1899 && t.learned_close_ripples == 1899);
+  assert(t.pin_engage_close_ripples == 348);
+  assert(t.mean_current_ma == 27.5f && t.mean_open_current_ma == 26.5f && t.mean_close_current_ma == 28.5f);
+  assert(t.learned_open_current_factor == 1.21f && t.learned_close_current_factor == 1.64f);
+  assert(t.learned_open_confidence == 3 && t.learned_close_confidence == 4);
+  assert(t.last_open_candidate_factor == 1.25f && t.last_close_candidate_factor == 1.66f);
+  assert(t.last_open_peak_ma == 41.5f && t.last_close_peak_ma == 37.8f);
+  assert(t.last_learning_sample_valid && t.last_fault_code == lv6::FaultCode::BLOCKED);
+  // This boot's own.
+  assert(t.last_learn_ms == 5000 && "the relearn clock restarts at this boot");
+  assert(t.present && t.presence_known && "the driver probe of this boot");
+  assert(!t.blocked && "blocked is the caller's decision from last_fault_code");
+  assert(t.current_position_pct == 0.0f && "the position has its own key");
+
+  // A full-stroke zone stays one, and a byte no build wrote reads as full stroke.
+  saved.stroke_model = lv6::StrokeModel::FULL_STROKE;
+  assert(lv6::restore_persisted_telemetry(live, saved, 0).stroke_model == lv6::StrokeModel::FULL_STROKE);
+  saved.stroke_model = static_cast<lv6::StrokeModel>(7);
+  assert(lv6::restore_persisted_telemetry(live, saved, 0).stroke_model == lv6::StrokeModel::FULL_STROKE);
+}
+
 int main() {
+  test_boot_restores_every_learned_telemetry_field();
   test_rehome_to_the_seat_is_never_skipped();
   test_close_ceiling_never_exceeds_destruction();
   test_travel_scaling_tightens_a_partial_move();

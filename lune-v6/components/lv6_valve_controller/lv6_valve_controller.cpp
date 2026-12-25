@@ -230,33 +230,15 @@ void Lv6ValveController::setup() {
       MotorTelemetry saved;
       if (config_store_->load_motor_telemetry(i, saved)) {
         xSemaphoreTake(telemetry_mutex_, portMAX_DELAY);
-        telemetry_[i].learned_open_ms = saved.learned_open_ms;
-        telemetry_[i].learned_close_ms = saved.learned_close_ms;
-        telemetry_[i].deadzone_ms = saved.deadzone_ms;
-        telemetry_[i].mean_current_ma = saved.mean_current_ma;
-        telemetry_[i].mean_open_current_ma = saved.mean_open_current_ma;
-        telemetry_[i].mean_close_current_ma = saved.mean_close_current_ma;
-        telemetry_[i].movement_count = saved.movement_count;
-        telemetry_[i].movements_since_learn = saved.movements_since_learn;
-        // last_learn_ms is boot-relative (esp_timer ms). Restoring a prior boot's
-        // value makes (now - last) underflow (~1193h) and spuriously auto-relearn
-        // the moment drivers are enabled — which stack-overflowed lv6_valve.
-        // Restart the relearn clock from this boot; learned factors still load.
-        telemetry_[i].last_learn_ms =
-            static_cast<uint32_t>(esp_timer_get_time() / 1000);
-        telemetry_[i].learned_open_ripples = saved.learned_open_ripples;
-        telemetry_[i].learned_close_ripples = saved.learned_close_ripples;
-        telemetry_[i].pin_engage_close_ripples = saved.pin_engage_close_ripples;
-        telemetry_[i].learned_open_current_factor = saved.learned_open_current_factor;
-        telemetry_[i].learned_close_current_factor = saved.learned_close_current_factor;
-        telemetry_[i].learned_open_confidence = saved.learned_open_confidence;
-        telemetry_[i].learned_close_confidence = saved.learned_close_confidence;
-        telemetry_[i].last_open_candidate_factor = saved.last_open_candidate_factor;
-        telemetry_[i].last_close_candidate_factor = saved.last_close_candidate_factor;
-        telemetry_[i].last_open_peak_ma = saved.last_open_peak_ma;
-        telemetry_[i].last_close_peak_ma = saved.last_close_peak_ma;
-        telemetry_[i].last_learning_sample_valid = saved.last_learning_sample_valid;
-        telemetry_[i].last_fault_code = saved.last_fault_code;
+        // Everything learned comes back, stroke_model and the seating depth
+        // included; last_learn_ms is boot-relative (esp_timer ms) and restarts
+        // from this boot, or (now - last) underflows (~1193h) and auto-relearns
+        // the moment drivers are enabled, which stack-overflowed lv6_valve.
+        telemetry_[i] = restore_persisted_telemetry(
+            telemetry_[i], saved, static_cast<uint32_t>(esp_timer_get_time() / 1000));
+        if (telemetry_[i].stroke_model == StrokeModel::WORKING_RANGE)
+          ESP_LOGI(TAG, "Zone %d restored: working range %" PRIu32 " counts, 100%% = %" PRIu32 " counts",
+                   i + 1, telemetry_[i].contact_to_stop_close_ripples, telemetry_[i].learned_open_ripples);
         // An overrun stays blocked across a restart: re-homing again would push
         // the plunger another full stroke. Reset it from the zone's fault panel.
         if (saved.last_fault_code == FaultCode::MECHANICAL_OVERRUN) {
