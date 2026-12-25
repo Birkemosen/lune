@@ -3,6 +3,7 @@
 
 #include "stroke_learning.h"
 #include "safety_limits.h"
+#include "endpoint_logic.h"
 
 #include <cassert>
 #include <cmath>
@@ -566,6 +567,187 @@ void test_z5_late_breakover_after_a_distance_arm() {
   }
 }
 
+// 1. sal z5 2026-12-25 00:12: re-home close from a trusted 100 % in the working
+// range (100 % = pin release + 50 counts). Pin contact came at 93 counts, under
+// min_free_ripples, so the breakaway rung was not offered and the 36 mA popoff
+// stopped the set pin's bump at 624 counts: BLOCKED (JAM). The back-off retry
+// had 833 counts of free travel, got the rung, and pushed through the same bump
+// (peak 37.8 mA) to the seat at 2193 counts. Replayed from Home Assistant (2 Hz,
+// interpolated to the 10 ms tick, one cap-ladder frame per tick).
+struct CapReplay {
+  bool popoff_trip{false};
+  uint32_t trip_count{0};
+  uint32_t contact_count{0};
+  bool contact{false};
+  float peak_ma{0.0f};
+};
+
+CapReplay replay_cap_ladder(const std::vector<Row> &rows, bool from_released_pin,
+                            uint32_t contact_override = 0) {
+  CapLadder cfg{};  // .14: seat 34, popoff 36, breakaway 46
+  CapCounters counters{};
+  PinOnsetDetector onset{};
+  onset.reset();
+  SeatRiseDetector rise{};
+  rise.reset();
+  CapReplay r{};
+  float filt = 0.0f, baseline = 0.0f;
+  size_t i = 0;
+  for (uint32_t now = rows.front().t_ms; now <= rows.back().t_ms; now += 10) {
+    while (i + 1 < rows.size() && rows[i + 1].t_ms <= now)
+      i++;
+    const Row &a = rows[i];
+    const Row &b = rows[i + 1 < rows.size() ? i + 1 : i];
+    const float f = b.t_ms > a.t_ms ? float(now - a.t_ms) / float(b.t_ms - a.t_ms) : 0.0f;
+    const float raw = a.current_ma + (b.current_ma - a.current_ma) * f;
+    const uint32_t count = static_cast<uint32_t>(a.count + (b.count - a.count) * f);
+    filt = filt == 0.0f ? raw : filt * 0.95f + raw * 0.05f;
+    if (!r.contact && now >= 400 && (baseline == 0.0f || filt < baseline - 0.5f))
+      baseline = filt;
+    if (!r.contact) {
+      onset.observe(now, count, filt, baseline);
+      if (contact_override > 0 ? count >= contact_override : onset.detected()) {
+        r.contact = true;
+        r.contact_count = contact_override > 0 ? contact_override : onset.onset_count();
+      }
+    }
+    if (r.contact)
+      rise.observe(now, count, filt, r.contact_count, baseline);
+    CapContext ctx{};
+    ctx.past_blanking = now >= 250;
+    ctx.pin_breakaway = pin_breakaway_rung(r.contact, rise.armed(), r.contact_count,
+                                           StrokeLearningConfig{}.min_free_ripples, from_released_pin);
+    FrameStats fs{};
+    fs.mean_ma = raw;
+    fs.peak_ma = raw;
+    fs.valid_samples = 64;
+    r.peak_ma = std::max(r.peak_ma, raw);
+    if (evaluate_cap_ladder(cfg, ctx, fs, counters) == FastTrip::CLOSE_POPOFF && !r.popoff_trip) {
+      r.popoff_trip = true;
+      r.trip_count = count;
+    }
+  }
+  return r;
+}
+
+void test_z5_set_pin_from_100_pct_gets_the_breakaway_rung() {
+  assert(close_from_released_pin(true, true, true, true, 100.0f));
+  assert(!close_from_released_pin(false, true, true, true, 100.0f) && "full-stroke zone: 100 % is the gear stop");
+  assert(!close_from_released_pin(true, true, true, false, 100.0f) && "a hint is not a released pin");
+  assert(!close_from_released_pin(true, true, true, true, 98.0f) && "partly open: on the pin");
+  assert(!close_from_released_pin(true, false, true, true, 100.0f));
+  assert(!close_from_released_pin(true, true, false, true, 100.0f));
+  // The rung itself: free travel or a released pin, and never past the bump.
+  assert(pin_breakaway_rung(true, false, 93, 100, true));
+  assert(!pin_breakaway_rung(true, false, 93, 100, false) && "z6: meeting the pin at once keeps popoff");
+  assert(pin_breakaway_rung(true, false, 120, 100, false));
+  assert(!pin_breakaway_rung(true, true, 93, 100, true) && "past the bump the seat keeps popoff");
+  assert(!pin_breakaway_rung(false, false, 0, 100, true));
+
+  const auto close = load("ha-z5-close-pin-set-2026-12-25.csv");
+  const auto retry = load("ha-z5-close-pin-set-retry-2026-12-25.csv");
+  assert(close.size() > 20 && retry.size() > 80);
+  // Contact as the firmware recorded it (evidence contact_count 93); at 2 Hz the
+  // onset replay cannot place it that closely.
+  const CapReplay before = replay_cap_ladder(close, false, 93);
+  assert(before.popoff_trip && before.trip_count > 560 && before.trip_count <= 624 &&
+         "the old gate: popoff stops the bump where the fault came");
+  const CapReplay after = replay_cap_ladder(close, true, 93);
+  assert(!after.popoff_trip && after.peak_ma < CapLadder{}.breakaway_ma &&
+         "from a released pin the bump is under the breakaway rung");
+  // The retry is the same bump with free travel first: its own onset is past
+  // min_free_ripples, so it had the rung without the new rule, and the seat at
+  // the end stays on popoff (no trip: it ends on the seat cap at ~34 mA).
+  const CapReplay pushed = replay_cap_ladder(retry, false);
+  assert(pushed.contact && pushed.contact_count >= StrokeLearningConfig{}.min_free_ripples);
+  assert(!pushed.popoff_trip && pushed.peak_ma > CapLadder{}.popoff_ma && pushed.peak_ma < CapLadder{}.breakaway_ma);
+  std::printf("z5 set pin: old gate popoff at %u counts (peak %.1f mA); released pin no trip (peak %.1f); "
+              "retry contact %u, peak %.1f mA, no trip\n",
+              static_cast<unsigned>(before.trip_count), before.peak_ma, after.peak_ma,
+              static_cast<unsigned>(pushed.contact_count), pushed.peak_ma);
+}
+
+// stueetage z4 (Køkken), working-range learning. A close step on the seal ends a
+// learning close unless it is well short of where the seat is expected
+// (seat_stop_short, margin max(40, 4 % of the reference) as seat_short_margin_).
+// The reference was the open leg the close returns over, but a close counts
+// ~135 more than its leg on this actuator, so a step ~220 counts before the wall
+// passed. Pass counts from the device log of the supervised relearn
+// (2026-12-25 09:40) and from Home Assistant for the 02:46 relearn whose last
+// close (2178, 30.5 mA) left the zero point ~400 counts high (BLOCKED at 04:59).
+struct LearnPass {
+  uint32_t leg;
+  uint32_t close;
+};
+
+uint32_t learn_short_margin(uint32_t expected) {
+  const uint32_t learned_close = 1980;  // the zone's stroke before these relearns
+  const uint32_t stroke = expected > learned_close ? expected : learned_close;
+  const uint32_t frac = static_cast<uint32_t>(stroke * 0.04f);
+  return frac > 40 ? frac : 40;
+}
+
+void test_learn_close_reference_counts_what_the_closes_ran_past_their_leg() {
+  // Supervised relearn: 2343 (wall), 2113 (close step at 30.9 mA), 2332, 2336.
+  const LearnPass now[] = {{2201, 2343}, {2201, 2113}, {2201, 2332}, {2201, 2336}};
+  LearnCloseReference ref{};
+  for (size_t k = 0; k < 4; k++) {
+    const uint32_t old_ref = now[k].leg;
+    const uint32_t new_ref = ref.expected(now[k].leg);
+    const bool old_short = seat_stop_short(now[k].close, old_ref, learn_short_margin(old_ref));
+    const bool new_short = seat_stop_short(now[k].close, new_ref, learn_short_margin(new_ref));
+    if (k == 0)
+      assert(new_ref == old_ref && "first pass: no history, the open leg as before");
+    if (k == 1) {
+      assert(!old_short && "the bug: 2113 + 88 = 2201, on the margin's edge, taken as the seat");
+      assert(new_ref == 2343 && new_short && "now ~230 short of 2343: the step is ignored, closing on");
+    }
+    if (k >= 2)
+      assert(!new_short && "the wall itself (2332/2336) is not short of 2343");
+    ClosePassResult pass{};
+    pass.seat_confirmed = true;
+    pass.total_count = now[k].close;
+    ref.on_close(now[k].leg, pass);
+  }
+  assert(ref.max_excess == 142);
+
+  // 02:46 relearn (HA): 2113, 2538, 2146, 2428, 2178 after 2200-count legs. The
+  // short ones end at 30-34 mA, the catch-ups at 36-42 mA.
+  const LearnPass night[] = {{2200, 2113}, {2200, 2538}, {2200, 2146}, {2200, 2428}, {2200, 2178}};
+  ref.reset();
+  for (size_t k = 0; k < 5; k++) {
+    const uint32_t new_ref = ref.expected(night[k].leg);
+    const bool old_short = seat_stop_short(night[k].close, night[k].leg, learn_short_margin(night[k].leg));
+    const bool new_short = seat_stop_short(night[k].close, new_ref, learn_short_margin(new_ref));
+    if (k == 2 || k == 4) {
+      assert(!old_short && "accepted as the seat before");
+      assert(new_short && "now ignored: 2146 / 2178 against 2538");
+    }
+    ClosePassResult pass{};
+    pass.seat_confirmed = true;
+    pass.total_count = night[k].close;
+    ref.on_close(night[k].leg, pass);
+  }
+  // The catch-up after a short close carries that close's deficit, so the
+  // reference can overshoot the wall (~2336 here): the wall's own close step is
+  // then ignored too, and the close ends on the seat cap or a stall at that
+  // wall. Neither is gated by this guard, so it ends at the wall, never short.
+  assert(ref.max_excess == 338);
+  assert(ref.expected(2200) < static_cast<uint32_t>(2200 * 1.25f) && "inside the unchanged learning ceiling");
+
+  // A pass that did not confirm a seat, or came back short of its leg, says
+  // nothing about how far a close runs past it.
+  ref.reset();
+  ClosePassResult failed{};
+  failed.total_count = 2600;
+  ref.on_close(2200, failed);
+  ClosePassResult short_pass{};
+  short_pass.seat_confirmed = true;
+  short_pass.total_count = 2113;
+  ref.on_close(2200, short_pass);
+  assert(ref.max_excess == 0 && ref.expected(2200) == 2200 && ref.expected(0) == 0);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -581,6 +763,8 @@ int main(int argc, char **argv) {
   test_seat_rise_passes_a_set_pin_breakaway();
   test_z5_overrun_replay_lifts_the_ceiling_but_not_the_window();
   test_z5_late_breakover_after_a_distance_arm();
+  test_z5_set_pin_from_100_pct_gets_the_breakaway_rung();
+  test_learn_close_reference_counts_what_the_closes_ran_past_their_leg();
   test_seat_rise_scales_with_the_pin_load();
   test_happy_path_learns_the_median_range();
   test_starting_on_the_pin_grows_the_open_leg();

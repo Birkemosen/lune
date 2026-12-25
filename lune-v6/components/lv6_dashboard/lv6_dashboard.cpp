@@ -2606,7 +2606,8 @@ void LV6Dashboard::append_fault_evidence_json_(char *buf, size_t cap, size_t &of
           "\"run_ms\":%lu,\"ceiling_ms\":%lu,\"counts\":%lu,\"ceiling_counts\":%lu,"
           "\"ceiling_source\":\"%s\",\"breach\":\"%s\",\"ceiling_lifted\":%s,"
           "\"contact_count\":%lu,\"breakover_count\":%lu,\"seal_count\":%lu,"
-          "\"last_ma\":%s,\"plateau_ma\":%s,\"peak_ma\":%s}",
+          "\"last_ma\":%s,\"plateau_ma\":%s,\"peak_ma\":%s,"
+          "\"recovered\":%s,\"retry_seat_count\":%lu}",
           lv6::fault_code_to_string(ev.code), at, ev.direction_open ? "open" : "close",
           ev.drive_to_endstop ? "true" : "false", ev.calibrating ? "true" : "false", start,
           ev.position_confident ? "true" : "false", static_cast<unsigned long>(ev.run_ms),
@@ -2614,7 +2615,8 @@ void LV6Dashboard::append_fault_evidence_json_(char *buf, size_t cap, size_t &of
           static_cast<unsigned long>(ev.ceiling_counts), lv6::ceiling_source_name(ev.ceiling_source),
           lv6::fault_breach_to_string(ev.breach), ev.ceiling_lifted ? "true" : "false",
           static_cast<unsigned long>(ev.contact_count), static_cast<unsigned long>(ev.breakover_count),
-          static_cast<unsigned long>(ev.seal_count), last, plateau, peak);
+          static_cast<unsigned long>(ev.seal_count), last, plateau, peak,
+          ev.recovered ? "true" : "false", static_cast<unsigned long>(ev.retry_seat_count));
 }
 
 void LV6Dashboard::handle_settings_(AsyncWebServerRequest *request) {
@@ -2808,7 +2810,7 @@ void LV6Dashboard::handle_diagnostics_(AsyncWebServerRequest *request) {
   // GET /api/v1/zones/{n} -> motor.last_fault). Built apart and appended whole,
   // so a full extras buffer drops the list rather than breaking the JSON.
   if (this->valve_controller_) {
-    static char fault_json[1024];
+    static char fault_json[1536];  // six records at their longest (~190 each)
     size_t fo = 0;
     bool first = true;
     appendf(fault_json, sizeof(fault_json), fo, ",\"motor_fault_evidence\":[");
@@ -2818,11 +2820,12 @@ void LV6Dashboard::handle_diagnostics_(AsyncWebServerRequest *request) {
         continue;
       appendf(fault_json, sizeof(fault_json), fo,
               "%s{\"zone\":%u,\"code\":\"%s\",\"breach\":\"%s\",\"run_ms\":%lu,\"ceiling_ms\":%lu,"
-              "\"counts\":%lu,\"ceiling_counts\":%lu,\"ceiling_lifted\":%s}",
+              "\"counts\":%lu,\"ceiling_counts\":%lu,\"ceiling_lifted\":%s,\"recovered\":%s}",
               first ? "" : ",", static_cast<unsigned>(z + 1), lv6::fault_code_to_string(ev.code),
               lv6::fault_breach_to_string(ev.breach), static_cast<unsigned long>(ev.run_ms),
               static_cast<unsigned long>(ev.ceiling_ms), static_cast<unsigned long>(ev.counts),
-              static_cast<unsigned long>(ev.ceiling_counts), ev.ceiling_lifted ? "true" : "false");
+              static_cast<unsigned long>(ev.ceiling_counts), ev.ceiling_lifted ? "true" : "false",
+              ev.recovered ? "true" : "false");
       first = false;
     }
     if (appendf(fault_json, sizeof(fault_json), fo, "]"))

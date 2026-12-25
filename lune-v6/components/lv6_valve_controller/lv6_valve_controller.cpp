@@ -230,33 +230,15 @@ void Lv6ValveController::setup() {
       MotorTelemetry saved;
       if (config_store_->load_motor_telemetry(i, saved)) {
         xSemaphoreTake(telemetry_mutex_, portMAX_DELAY);
-        telemetry_[i].learned_open_ms = saved.learned_open_ms;
-        telemetry_[i].learned_close_ms = saved.learned_close_ms;
-        telemetry_[i].deadzone_ms = saved.deadzone_ms;
-        telemetry_[i].mean_current_ma = saved.mean_current_ma;
-        telemetry_[i].mean_open_current_ma = saved.mean_open_current_ma;
-        telemetry_[i].mean_close_current_ma = saved.mean_close_current_ma;
-        telemetry_[i].movement_count = saved.movement_count;
-        telemetry_[i].movements_since_learn = saved.movements_since_learn;
-        // last_learn_ms is boot-relative (esp_timer ms). Restoring a prior boot's
-        // value makes (now - last) underflow (~1193h) and spuriously auto-relearn
-        // the moment drivers are enabled — which stack-overflowed lv6_valve.
-        // Restart the relearn clock from this boot; learned factors still load.
-        telemetry_[i].last_learn_ms =
-            static_cast<uint32_t>(esp_timer_get_time() / 1000);
-        telemetry_[i].learned_open_ripples = saved.learned_open_ripples;
-        telemetry_[i].learned_close_ripples = saved.learned_close_ripples;
-        telemetry_[i].pin_engage_close_ripples = saved.pin_engage_close_ripples;
-        telemetry_[i].learned_open_current_factor = saved.learned_open_current_factor;
-        telemetry_[i].learned_close_current_factor = saved.learned_close_current_factor;
-        telemetry_[i].learned_open_confidence = saved.learned_open_confidence;
-        telemetry_[i].learned_close_confidence = saved.learned_close_confidence;
-        telemetry_[i].last_open_candidate_factor = saved.last_open_candidate_factor;
-        telemetry_[i].last_close_candidate_factor = saved.last_close_candidate_factor;
-        telemetry_[i].last_open_peak_ma = saved.last_open_peak_ma;
-        telemetry_[i].last_close_peak_ma = saved.last_close_peak_ma;
-        telemetry_[i].last_learning_sample_valid = saved.last_learning_sample_valid;
-        telemetry_[i].last_fault_code = saved.last_fault_code;
+        // Everything learned comes back, stroke_model and the seating depth
+        // included; last_learn_ms is boot-relative (esp_timer ms) and restarts
+        // from this boot, or (now - last) underflows (~1193h) and auto-relearns
+        // the moment drivers are enabled, which stack-overflowed lv6_valve.
+        telemetry_[i] = restore_persisted_telemetry(
+            telemetry_[i], saved, static_cast<uint32_t>(esp_timer_get_time() / 1000));
+        if (telemetry_[i].stroke_model == StrokeModel::WORKING_RANGE)
+          ESP_LOGI(TAG, "Zone %d restored: working range %" PRIu32 " counts, 100%% = %" PRIu32 " counts",
+                   i + 1, telemetry_[i].contact_to_stop_close_ripples, telemetry_[i].learned_open_ripples);
         // An overrun stays blocked across a restart: re-homing again would push
         // the plunger another full stroke. Reset it from the zone's fault panel.
         if (saved.last_fault_code == FaultCode::MECHANICAL_OVERRUN) {
@@ -1685,6 +1667,9 @@ void Lv6ValveController::execute_move_(uint8_t zone, float target_pct) {
   // to the target), so soft-approach engages in the final stretch regardless of
   // where the move started.
   drive_to_endstop_active_ = drive_to_endstop;
+  close_from_released_pin_ = close_from_released_pin(working_range, drive_to_endstop,
+                                                     dir == MotorDirection::CLOSE,
+                                                     position_confident_[zone], current_pct);
   approach_stroke_ms_ = (travel_time_ms > 0.0f) ? static_cast<uint32_t>(travel_time_ms) : 0;
   approach_stroke_ripples_ = 0;
   if (ripple_enabled_) {
@@ -1815,6 +1800,8 @@ void Lv6ValveController::execute_move_(uint8_t zone, float target_pct) {
     xSemaphoreGive(telemetry_mutex_);
     execute_move_(zone, 0.0f);
     seat_retrying_ = false;
+    if (current_fault_code_ == FaultCode::NONE && endpoint_confirmed_)
+      mark_fault_recovered_(zone);
     return;
   }
 
@@ -1887,6 +1874,7 @@ bool Lv6ValveController::start_motor_(uint8_t zone, MotorDirection dir, bool ove
   move_aborted_ = false;
   seat_early_logged_ = false;
   seat_short_logged_ = false;
+  close_from_released_pin_ = false;  // execute_move_ sets it for its own close
 
   DRV8215 *driver = nullptr;
   if (!gpio_backend_enabled_) {
@@ -2404,9 +2392,11 @@ void Lv6ValveController::process_tick_() {
     // a close that meets the pin without free travel first (a re-home from a
     // partly open valve, the seat within reach) keeps the ordinary popoff -
     // stueetage z6 pressed its seat to 41.8 mA under the breakaway rung.
+    // A close from a trusted 100 % in a working-range zone has let go of the pin
+    // too, by the margin only (1. sal z5 2026-12-25: contact at 93 counts).
     if (rev33_backend_ != nullptr && current_dir_ == MotorDirection::CLOSE &&
-        stroke_.contact_seen() && !seat_rise_.armed() &&
-        stroke_.contact_count() >= StrokeLearningConfig{}.min_free_ripples)
+        pin_breakaway_rung(stroke_.contact_seen(), seat_rise_.armed(), stroke_.contact_count(),
+                           StrokeLearningConfig{}.min_free_ripples, close_from_released_pin_))
       bits |= 0x10;
     cap_ctx_.store(bits, std::memory_order_release);
   }
@@ -2977,7 +2967,7 @@ uint32_t Lv6ValveController::trusted_seat_expected_() const {
   if (current_dir_ != MotorDirection::CLOSE || current_zone_ >= NUM_ZONES)
     return 0;
   if (calibrating_)
-    return cal_seat_expected_;
+    return cal_seat_short_ref_ > 0 ? cal_seat_short_ref_ : cal_seat_expected_;
   if (!drive_to_endstop_active_ || !position_confident_[current_zone_])
     return 0;
   xSemaphoreTake(telemetry_mutex_, portMAX_DELAY);
@@ -3716,6 +3706,23 @@ void Lv6ValveController::record_fault_evidence_(FaultCode code) {
     config_store_->save_motor_fault_evidence(current_zone_, ev);
 }
 
+void Lv6ValveController::mark_fault_recovered_(uint8_t zone) {
+  if (zone >= NUM_ZONES || telemetry_mutex_ == nullptr)
+    return;
+  const uint32_t seat_count = get_motion_count_();
+  xSemaphoreTake(telemetry_mutex_, portMAX_DELAY);
+  MotorFaultEvidence &ev = fault_evidence_[zone];
+  mark_fault_evidence_recovered(ev, seat_count);
+  const MotorFaultEvidence copy = ev;
+  xSemaphoreGive(telemetry_mutex_);
+  if (copy.code == FaultCode::NONE)
+    return;
+  ESP_LOGI(TAG, "Motor %d %s recovered: the retry seated after %" PRIu32 " counts", zone + 1,
+           fault_code_to_string(copy.code), seat_count);
+  if (config_store_)
+    config_store_->save_motor_fault_evidence(zone, copy);
+}
+
 MotorFaultEvidence Lv6ValveController::get_fault_evidence(uint8_t zone) const {
   // Callable from other components before this one's setup() (or after it
   // failed): no mutex yet means nothing recorded yet.
@@ -4286,8 +4293,10 @@ bool Lv6ValveController::home_to_seat_(uint8_t zone) {
              static_cast<unsigned>(LEARN_CLOSE_BACKOFF_MAX));
     calibration_backoff_open_(zone, open_ms);
     ms = calibration_pass_(zone, MotorDirection::CLOSE);
-    if (ms > 0 && endpoint_confirmed_)
+    if (ms > 0 && endpoint_confirmed_) {
+      mark_fault_recovered_(zone);
       return true;
+    }
     code = current_fault_code_;
     ran = motor_run_time_ms_;
     if (!close_needs_backoff(code))
@@ -4401,6 +4410,7 @@ bool Lv6ValveController::learn_working_range_(uint8_t zone, uint8_t attempt) {
   bump(/*home done → next is open*/ 2);
 
   uint32_t last_open_leg_count = 0;
+  LearnCloseReference close_ref{};
   while (learner.step() == LearnStep::OPEN_LEG) {
     set_learning_progress_(zone,
                            static_cast<uint8_t>(std::min(99, (100 * static_cast<int>(done)) /
@@ -4420,9 +4430,15 @@ bool Lv6ValveController::learn_working_range_(uint8_t zone, uint8_t attempt) {
                                                                  std::max(1, static_cast<int>(expected)))),
                            /*close*/ 3, learner.samples(), need);
     ClosePassResult pass{};
-    cal_seat_expected_ = last_open_leg_count;
+    cal_seat_expected_ = last_open_leg_count;  // sizes the close ceiling
+    cal_seat_short_ref_ = close_ref.expected(last_open_leg_count);
+    if (cal_seat_short_ref_ > last_open_leg_count)
+      ESP_LOGI(TAG, "Learning zone %d: seat expected at %" PRIu32 " counts (open leg %" PRIu32 " + %" PRIu32
+                    " the closes ran past it)", zone + 1, cal_seat_short_ref_, last_open_leg_count,
+               close_ref.max_excess);
     pass.ms = calibration_pass_(zone, MotorDirection::CLOSE);
     cal_seat_expected_ = 0;
+    cal_seat_short_ref_ = 0;
     if (calibration_aborted_())
       return false;
     pass.seat_confirmed = pass.ms > 0 && endpoint_confirmed_;
@@ -4435,6 +4451,7 @@ bool Lv6ValveController::learn_working_range_(uint8_t zone, uint8_t attempt) {
              pass.pin_seen ? "onset" : "not seen", pass.pin_count, pass.pin_count,
              pass.pin_seen && pass.total_count > pass.pin_count ? pass.total_count - pass.pin_count : 0u);
     learner.on_close_pass(pass);
+    close_ref.on_close(last_open_leg_count, pass);
     bump(/*open next or done*/ 2);
   }
 
