@@ -2985,7 +2985,7 @@ uint32_t Lv6ValveController::trusted_seat_expected_() const {
   if (current_dir_ != MotorDirection::CLOSE || current_zone_ >= NUM_ZONES)
     return 0;
   if (calibrating_)
-    return cal_seat_expected_;
+    return cal_seat_short_ref_ > 0 ? cal_seat_short_ref_ : cal_seat_expected_;
   if (!drive_to_endstop_active_ || !position_confident_[current_zone_])
     return 0;
   xSemaphoreTake(telemetry_mutex_, portMAX_DELAY);
@@ -4428,6 +4428,7 @@ bool Lv6ValveController::learn_working_range_(uint8_t zone, uint8_t attempt) {
   bump(/*home done → next is open*/ 2);
 
   uint32_t last_open_leg_count = 0;
+  LearnCloseReference close_ref{};
   while (learner.step() == LearnStep::OPEN_LEG) {
     set_learning_progress_(zone,
                            static_cast<uint8_t>(std::min(99, (100 * static_cast<int>(done)) /
@@ -4447,9 +4448,15 @@ bool Lv6ValveController::learn_working_range_(uint8_t zone, uint8_t attempt) {
                                                                  std::max(1, static_cast<int>(expected)))),
                            /*close*/ 3, learner.samples(), need);
     ClosePassResult pass{};
-    cal_seat_expected_ = last_open_leg_count;
+    cal_seat_expected_ = last_open_leg_count;  // sizes the close ceiling
+    cal_seat_short_ref_ = close_ref.expected(last_open_leg_count);
+    if (cal_seat_short_ref_ > last_open_leg_count)
+      ESP_LOGI(TAG, "Learning zone %d: seat expected at %" PRIu32 " counts (open leg %" PRIu32 " + %" PRIu32
+                    " the closes ran past it)", zone + 1, cal_seat_short_ref_, last_open_leg_count,
+               close_ref.max_excess);
     pass.ms = calibration_pass_(zone, MotorDirection::CLOSE);
     cal_seat_expected_ = 0;
+    cal_seat_short_ref_ = 0;
     if (calibration_aborted_())
       return false;
     pass.seat_confirmed = pass.ms > 0 && endpoint_confirmed_;
@@ -4462,6 +4469,7 @@ bool Lv6ValveController::learn_working_range_(uint8_t zone, uint8_t attempt) {
              pass.pin_seen ? "onset" : "not seen", pass.pin_count, pass.pin_count,
              pass.pin_seen && pass.total_count > pass.pin_count ? pass.total_count - pass.pin_count : 0u);
     learner.on_close_pass(pass);
+    close_ref.on_close(last_open_leg_count, pass);
     bump(/*open next or done*/ 2);
   }
 

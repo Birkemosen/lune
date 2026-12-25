@@ -688,6 +688,10 @@ class Lv6ValveController : public esphome::Component {
   /// Learning: the open leg just counted from the seat, i.e. where the next
   /// close pass should seat (the stored stroke may be the one being replaced).
   uint32_t cal_seat_expected_{0};
+  /// Working-range learning: where the close should meet the wall for the short-of-seat
+  /// guard (open leg + the most an earlier close ran past its leg, LearnCloseReference).
+  /// 0 = use cal_seat_expected_. The close ceiling stays on cal_seat_expected_.
+  uint32_t cal_seat_short_ref_{0};
   bool seat_short_logged_ = false;
   /// Rev 3.3 close past pin contact: the seat rise (+1 mA over the plateau) is
   /// where the seal first bears, not the seat. A soft insert compresses ~450

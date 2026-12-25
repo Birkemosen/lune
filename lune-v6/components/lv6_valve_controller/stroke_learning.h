@@ -269,6 +269,31 @@ struct ClosePassResult {
   uint32_t ms{0};
 };
 
+/// Where a learning close should meet the wall, for the short-of-seat guard
+/// (close step and seal-as-seat are ignored well short of it). A close counts
+/// more than the open leg it returns over (stueetage z4 2026-12-25: 2332-2343
+/// back over 2201), so the open leg alone let a 31 mA step 220 counts before
+/// the wall pass as the seat at 2113, on the edge of the 88-count margin; the
+/// 02:50 relearn ended that way at 2178 and left the zero point ~400 counts
+/// high. The reference is the open leg plus the most an earlier confirmed close
+/// of this learn ran past its own leg. A close after a short one counts that
+/// deficit too, so this can overshoot: then the wall's own step is ignored and
+/// the close ends on the seat cap or a stall at the same wall, never short.
+/// Only the guard reads it; the close ceiling stays on the open leg.
+struct LearnCloseReference {
+  uint32_t max_excess{0};
+
+  void reset() { max_excess = 0; }
+  void on_close(uint32_t open_leg, const ClosePassResult &pass) {
+    if (!pass.seat_confirmed || open_leg == 0 || pass.total_count <= open_leg)
+      return;
+    const uint32_t excess = pass.total_count - open_leg;
+    if (excess > max_excess)
+      max_excess = excess;
+  }
+  uint32_t expected(uint32_t open_leg) const { return open_leg == 0 ? 0 : open_leg + max_excess; }
+};
+
 struct LearnedStroke {
   uint32_t working_ripples{0};  ///< median pin -> seat
   uint32_t free_ripples{0};     ///< median free travel before the pin (diagnostic)
