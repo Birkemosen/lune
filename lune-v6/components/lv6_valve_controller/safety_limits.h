@@ -468,4 +468,20 @@ inline bool skip_small_move(float diff_pct, float min_move_pct, float target_pct
   return !must_seat && (diff_pct < 0.0f ? -diff_pct : diff_pct) < min_move_pct;
 }
 
+/// The anti-drift re-home before an open leg closes to the seat so the leg starts
+/// from a confirmed datum. A valve whose last stop confirmed the seat (a close that
+/// ended on its endpoint, or a learn) and that has not run since is already on
+/// that datum: a second close only presses on into the seat it sits on. Where the
+/// seat was taken at the seal (no wall within the press window) that press runs
+/// on toward the wall, past a 0 % close's ceiling. 1. sal z4 2026-12-25: both
+/// learns ended on the seal, and the re-home before the commanded 100 % ended
+/// MECHANICAL_OVERRUN at 466/466 counts (37.0 mA), then BLOCKED at 498/508
+/// (45.4 mA). A position that is only believed to be 0 % still re-homes.
+inline bool rehome_before_open(bool policy_requires, bool seat_confirmed_since_last_run,
+                               bool position_confident, float position_pct) {
+  const bool on_confirmed_seat =
+      seat_confirmed_since_last_run && position_confident && position_pct <= 0.01f;
+  return policy_requires && !on_confirmed_seat;
+}
+
 }  // namespace lv6
