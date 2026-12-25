@@ -1203,6 +1203,7 @@ void Lv6ValveController::set_position_hint(uint8_t zone, PositionHint hint) {
   telemetry_[zone].current_position_pct = pct;
   xSemaphoreGive(telemetry_mutex_);
   position_confident_[zone] = confident;
+  seat_confirmed_[zone] = false;  // a hint, not a stop the motor confirmed
   breakaway_count_[zone] = 0;
   ESP_LOGI(TAG, "Zone %d position from the reset guide: %s (%.0f %%, %s)", zone + 1,
            hint == PositionHint::CLOSED ? "closed" : hint == PositionHint::OPEN ? "open" : "middle", pct,
@@ -1575,7 +1576,15 @@ void Lv6ValveController::execute_move_(uint8_t zone, float target_pct) {
   // target needs the same datum as any other open leg.
   const bool working_range = uses_working_range_(zone);
   const bool intermediate = target_pct > 0.01f && (target_pct < 99.99f || working_range);
-  if (intermediate && !rehoming_ && rehome_required_(zone)) {
+  bool rehome = intermediate && !rehoming_ && rehome_required_(zone);
+  if (rehome && !rehome_before_open(true, seat_confirmed_[zone], position_confident_[zone], current_pct)) {
+    ESP_LOGI(TAG, "Motor %d is on the seat its last stop confirmed: no re-home before %.1f%%",
+             zone + 1, target_pct);
+    rehome = false;
+    moves_since_rehome_[zone] = 0;
+    last_rehome_ms_[zone] = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+  }
+  if (rehome) {
     ESP_LOGI(TAG, "Motor %d re-homing before %.1f%% (pos was %.1f%%)", zone + 1,
              target_pct, current_pct);
     rehoming_ = true;
@@ -1813,6 +1822,8 @@ void Lv6ValveController::execute_move_(uint8_t zone, float target_pct) {
       if (endpoint_confirmed_) {
         // Endstop reached — position is definitively at the limit.
         telemetry_[zone].current_position_pct = target_pct;
+        if (target_pct <= 0.01f)
+          seat_confirmed_[zone] = true;
       }
       // Otherwise retain the previous position: a timeout or unclassified
       // stop must never be promoted to a confirmed mechanical limit.
@@ -1898,6 +1909,7 @@ bool Lv6ValveController::start_motor_(uint8_t zone, MotorDirection dir, bool ove
 
   current_zone_ = zone;
   current_dir_ = dir;
+  seat_confirmed_[zone] = false;  // the valve leaves the seat its last stop confirmed
   motor_run_time_ms_ = 0;
   drive_phase_elapsed_ms_ = 0;
   drive_output_enabled_ = false;
@@ -4490,6 +4502,7 @@ bool Lv6ValveController::learn_working_range_(uint8_t zone, uint8_t attempt) {
   t.current_position_pct = 0.0f;  // every sequence ends on the seat
   xSemaphoreGive(telemetry_mutex_);
   position_confident_[zone] = true;
+  seat_confirmed_[zone] = true;  // the last close pass confirmed the seat
   save_telemetry_(zone);
 
   ESP_LOGI(TAG, "Learning zone %d OK: working range %" PRIu32 " counts (spread %" PRIu32

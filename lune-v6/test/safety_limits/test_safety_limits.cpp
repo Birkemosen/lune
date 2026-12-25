@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 using namespace lv6;
 
@@ -360,6 +361,54 @@ void test_rehome_to_the_seat_is_never_skipped() {
   assert(skip_small_move(0.0f, 5.0f, 0.0f, false, true));
 }
 
+// 1. sal z4 2026-12-25: each learn ended its last close on the seal ("no wall 701
+// counts past the seal ... taking the seal as the seat"), and the commanded 100 %
+// re-homed from that confirmed 0 % first. A close from 0 % gets only the seat
+// approach margin (15 %), and the press ran on toward the wall past it:
+// MECHANICAL_OVERRUN at 466/466 counts (37.0 mA, learn 1), BLOCKED at 498/508
+// (45.4 mA, learn 2; the back-off retry found the wall). The open leg can start
+// from the seat the learn confirmed; only a believed 0 % re-homes.
+void test_open_from_a_seat_the_last_stop_confirmed_does_not_rehome() {
+  // The two ceilings in the evidence: 0 % + 15 % of 100 % = 1761 / 1989 counts.
+  for (const auto &c : {std::pair<uint32_t, uint32_t>{1761, 466}, {1989, 508}}) {
+    MoveCeilingInputs in = close_inputs();
+    in.drive_to_endstop = true;
+    in.position_confident = true;
+    in.learned_stroke_ms = 19000;
+    in.learned_stroke_counts = c.first;
+    in.remaining_fraction = 0.15f;
+    assert(compute_move_ceiling(in).limit_counts == c.second);
+  }
+
+  // Controller sequence, with the flag the controller keeps per zone.
+  bool seat_confirmed = false;     // boot
+  bool confident = false;
+  float pos = 0.0f;                // restored from NVS
+  assert(rehome_before_open(true, seat_confirmed, confident, pos) && "boot: re-home");
+
+  seat_confirmed = true;           // learn OK: last close pass confirmed the seat
+  confident = true;
+  pos = 0.0f;
+  assert(!rehome_before_open(true, seat_confirmed, confident, pos) &&
+         "the open to 100 % after a learn starts from the learned seat");
+
+  seat_confirmed = false;          // motor started: open by count to 100 %
+  pos = 100.0f;
+  assert(rehome_before_open(true, seat_confirmed, confident, pos) && "100 % -> 40 %: re-home");
+
+  seat_confirmed = true;           // the re-home's close confirmed its endpoint
+  pos = 0.0f;
+  assert(!rehome_before_open(true, seat_confirmed, confident, pos));
+
+  // 0 % without a stop that confirmed it (a count close clamped at 0, a reset
+  // guide hint, a fault cleared position confidence): still re-homes.
+  assert(rehome_before_open(true, false, true, 0.0f));
+  assert(rehome_before_open(true, true, false, 0.0f));
+  assert(rehome_before_open(true, true, true, 3.0f));
+  // A policy that does not ask for a re-home is unchanged.
+  assert(!rehome_before_open(false, false, false, 40.0f));
+}
+
 }  // namespace
 
 
@@ -541,6 +590,7 @@ void test_boot_restores_every_learned_telemetry_field() {
 int main() {
   test_boot_restores_every_learned_telemetry_field();
   test_rehome_to_the_seat_is_never_skipped();
+  test_open_from_a_seat_the_last_stop_confirmed_does_not_rehome();
   test_close_ceiling_never_exceeds_destruction();
   test_travel_scaling_tightens_a_partial_move();
   test_untrusted_position_is_identical_to_a_full_stroke();

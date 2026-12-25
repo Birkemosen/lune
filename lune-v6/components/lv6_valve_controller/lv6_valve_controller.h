@@ -794,6 +794,11 @@ class Lv6ValveController : public esphome::Component {
   /// ripple count, so error cannot compound across moves.
   uint32_t moves_since_rehome_[NUM_ZONES] = {};
   uint32_t last_rehome_ms_[NUM_ZONES] = {};
+  /// The zone's last stop confirmed the seat (a close on its endpoint, or a
+  /// learn) and it has not run since: an open leg can start from there without a
+  /// re-home (rehome_before_open). Cleared by every start of the zone's motor;
+  /// false after boot.
+  bool seat_confirmed_[NUM_ZONES] = {};
   /// Guards the one level of recursion in execute_move_().
   bool rehoming_ = false;
   /// Guards the one back-off retry of a blocked close to the seat.
